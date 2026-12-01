@@ -315,10 +315,16 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
           <div className="relative w-0 h-0 flex items-center justify-center">
             {/* Dynamic Dispersion Circle (aiming bloom) centered */}
             <div
-              className="absolute rounded-full border border-dashed border-emerald-400/70 pointer-events-none transition-all duration-75"
+              className={`absolute rounded-full border border-dashed pointer-events-none transition-all duration-75 ${
+                engine.isOutsideGunArc
+                  ? 'border-rose-400/85'
+                  : engine.isGunAiming
+                  ? 'border-amber-400/85'
+                  : 'border-emerald-400/75'
+              }`}
               style={{
-                width: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
-                height: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
+                width: `${Math.max(16, Math.min(68, engine.currentDispersion * 65))}px`,
+                height: `${Math.max(16, Math.min(68, engine.currentDispersion * 65))}px`,
               }}
             />
 
@@ -381,12 +387,24 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
               </div>
             )}
 
-            {/* Gun Depression / Elevation Limit Indicator (УВН) */}
-            {engine.isAimBlockedByUBN && (
-              <div className="absolute left-7 top-0 text-[9px] font-bold tracking-wider text-amber-300 bg-neutral-950/90 px-1.5 py-0.5 rounded border border-amber-500/70 whitespace-nowrap">
-                УВН
-              </div>
-            )}
+            {/* Gun Arc / Turret Alignment / Depression Limit Indicators */}
+            <div className="absolute left-7 top-0 flex flex-col items-start gap-1">
+              {engine.isOutsideGunArc && (
+                <div className="text-[9px] font-bold tracking-wider text-rose-300 bg-neutral-950/95 px-1.5 py-0.5 rounded border border-rose-500/80 whitespace-nowrap">
+                  КОРПУС [A/D]
+                </div>
+              )}
+              {!engine.isOutsideGunArc && engine.isGunAiming && (
+                <div className="text-[9px] font-bold tracking-wider text-amber-300 bg-neutral-950/90 px-1.5 py-0.5 rounded border border-amber-500/70 whitespace-nowrap">
+                  НАВЕДЕННЯ...
+                </div>
+              )}
+              {engine.isAimBlockedByUBN && (
+                <div className="text-[9px] font-bold tracking-wider text-amber-300 bg-neutral-950/90 px-1.5 py-0.5 rounded border border-amber-500/70 whitespace-nowrap">
+                  УВН
+                </div>
+              )}
+            </div>
           </div>
         </div>
       ) : player && !player.isAlive ? (

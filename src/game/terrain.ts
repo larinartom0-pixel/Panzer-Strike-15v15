@@ -839,6 +839,140 @@ export class BattleTerrain {
     return false;
   }
 
+  public countBushesBetween(x1: number, z1: number, x2: number, z2: number): number {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const lenSq = dx * dx + dz * dz;
+    if (lenSq < 1) return 0;
+
+    let count = 0;
+    for (const b of this.bushes) {
+      const t = THREE.MathUtils.clamp(((b.x - x1) * dx + (b.z - z1) * dz) / lenSq, 0, 1);
+      if (t <= 0.04 || t >= 0.96) continue;
+      const cx = x1 + dx * t;
+      const cz = z1 + dz * t;
+      const distSq = (cx - b.x) * (cx - b.x) + (cz - b.z) * (cz - b.z);
+      if (distSq <= b.radius * b.radius) {
+        count++;
+        if (count >= 2) break;
+      }
+    }
+    return count;
+  }
+
+  public hasSolidCoverBetween(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number
+  ): boolean {
+    const dx = x2 - x1;
+    const dz = z2 - z1;
+    const lenSq = dx * dx + dz * dz;
+    if (lenSq < 0.25) return false;
+
+    for (const obs of this.coverObstacles) {
+      if (obs.type === 'tree') continue;
+
+      const tProj = THREE.MathUtils.clamp(((obs.x - x1) * dx + (obs.z - z1) * dz) / lenSq, 0, 1);
+      const nearX = x1 + dx * tProj;
+      const nearZ = z1 + dz * tProj;
+      if (Math.hypot(nearX - obs.x, nearZ - obs.z) > obs.radius + 0.5) continue;
+
+      const obsTopY = this.getHeight(obs.x, obs.z) + obs.height;
+
+      if (obs.shape === 'box' && obs.halfW !== undefined && obs.halfD !== undefined) {
+        // Exact 2D segment-vs-OBB slab test
+        const rot = obs.rotationY || 0;
+        const cosR = Math.cos(-rot);
+        const sinR = Math.sin(-rot);
+        const sdx = x1 - obs.x;
+        const sdz = z1 - obs.z;
+        const edx = x2 - obs.x;
+        const edz = z2 - obs.z;
+
+        const sx = sdx * cosR - sdz * sinR;
+        const sz = sdx * sinR + sdz * cosR;
+        const ex = edx * cosR - edz * sinR;
+        const ez = edx * sinR + edz * cosR;
+
+        const dLx = ex - sx;
+        const dLz = ez - sz;
+        let tMin = 0;
+        let tMax = 1;
+
+        if (Math.abs(dLx) < 1e-6) {
+          if (Math.abs(sx) > obs.halfW) continue;
+        } else {
+          let tx1 = (-obs.halfW - sx) / dLx;
+          let tx2 = (obs.halfW - sx) / dLx;
+          if (tx1 > tx2) {
+            const tmp = tx1;
+            tx1 = tx2;
+            tx2 = tmp;
+          }
+          tMin = Math.max(tMin, tx1);
+          tMax = Math.min(tMax, tx2);
+          if (tMin > tMax) continue;
+        }
+
+        if (Math.abs(dLz) < 1e-6) {
+          if (Math.abs(sz) > obs.halfD) continue;
+        } else {
+          let tz1 = (-obs.halfD - sz) / dLz;
+          let tz2 = (obs.halfD - sz) / dLz;
+          if (tz1 > tz2) {
+            const tmp = tz1;
+            tz1 = tz2;
+            tz2 = tmp;
+          }
+          tMin = Math.max(tMin, tz1);
+          tMax = Math.min(tMax, tz2);
+          if (tMin > tMax) continue;
+        }
+
+        const hitT = (tMin + tMax) * 0.5;
+        const lineY = THREE.MathUtils.lerp(y1, y2, hitT);
+        if (lineY <= obsTopY + 0.15) return true;
+      } else {
+        const lineY = THREE.MathUtils.lerp(y1, y2, tProj);
+        if (
+          Math.hypot(nearX - obs.x, nearZ - obs.z) < obs.radius * 0.88 &&
+          lineY <= obsTopY + 0.15
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  public hasLineOfSight(
+    x1: number,
+    y1: number,
+    z1: number,
+    x2: number,
+    y2: number,
+    z2: number
+  ): boolean {
+    const dist = Math.hypot(x2 - x1, z2 - z1);
+    if (dist > 1.5) {
+      const steps = Math.min(12, Math.max(5, Math.floor(dist / 28)));
+      for (let s = 1; s < steps; s++) {
+        const t = s / steps;
+        const px = THREE.MathUtils.lerp(x1, x2, t);
+        const pz = THREE.MathUtils.lerp(z1, z2, t);
+        const lineY = THREE.MathUtils.lerp(y1, y2, t);
+        if (this.getHeight(px, pz) > lineY + 0.25) {
+          return false;
+        }
+      }
+    }
+    return !this.hasSolidCoverBetween(x1, y1, z1, x2, y2, z2);
+  }
+
   update(delta: number) {
     const now = performance.now() * 0.003;
     const greenFlag = this.greenFlagGroup.getObjectByName('teamFlag') as THREE.Mesh;

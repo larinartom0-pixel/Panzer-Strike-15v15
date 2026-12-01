@@ -20,37 +20,10 @@ const _targetCenter = new THREE.Vector3();
 const _localAim = new THREE.Vector3();
 const _fireDir = new THREE.Vector3();
 
-function isBlockedBySolidObstacle(
-  x1: number,
-  y1: number,
-  z1: number,
-  x2: number,
-  y2: number,
-  z2: number,
-  terrain: BattleTerrain
-): boolean {
-  const dx = x2 - x1;
-  const dz = z2 - z1;
-  const lenSq = dx * dx + dz * dz;
-  if (lenSq < 1) return false;
-
-  for (const obs of terrain.coverObstacles) {
-    if (obs.type === 'tree') continue;
-    const t = THREE.MathUtils.clamp(((obs.x - x1) * dx + (obs.z - z1) * dz) / lenSq, 0, 1);
-    if (t <= 0.05 || t >= 0.95) continue;
-
-    const closestX = x1 + dx * t;
-    const closestZ = z1 + dz * t;
-    const lineY = THREE.MathUtils.lerp(y1, y2, t);
-    const obsTopY = terrain.getHeight(obs.x, obs.z) + obs.height;
-    if (lineY > obsTopY + 0.3) continue;
-
-    const hitRad = obs.shape === 'box' ? Math.max(obs.halfW || 3, obs.halfD || 3) * 0.85 : obs.radius;
-    if (Math.hypot(closestX - obs.x, closestZ - obs.z) < hitRad) {
-      return true;
-    }
-  }
-  return false;
+function wrapAngle(a: number): number {
+  while (a > Math.PI) a -= Math.PI * 2;
+  while (a < -Math.PI) a += Math.PI * 2;
+  return a;
 }
 
 function hasClearShot(
@@ -65,27 +38,13 @@ function hasClearShot(
   if (dist > maxDirectRange) return false;
   if (dist < 4) return true;
 
-  // Check terrain ridge blocking midpoints
-  const steps = 6;
-  for (let s = 1; s < steps; s++) {
-    const t = s / steps;
-    const px = bot.x + dx * t;
-    const pz = bot.z + dz * t;
-    const lineY = THREE.MathUtils.lerp(bot.y + 1.8, target.y + 1.3, t);
-    const groundY = terrain.getHeight(px, pz);
-    if (groundY > lineY + 1.4) {
-      return false;
-    }
-  }
-
-  return !isBlockedBySolidObstacle(
+  return terrain.hasLineOfSight(
     bot.x,
-    bot.y + 1.8,
+    bot.y + 1.85,
     bot.z,
     target.x,
-    target.y + 1.3,
-    target.z,
-    terrain
+    target.y + 1.35,
+    target.z
   );
 }
 
@@ -97,11 +56,20 @@ export function updateBotAI(
   mapData: MapData,
   effects: EffectsManager,
   ballistics: BallisticsSystem,
-  physicsCallbacks: PhysicsCallbacks
+  physicsCallbacks: PhysicsCallbacks,
+  greenCaptureProgress: number = 0,
+  redCaptureProgress: number = 0
 ) {
-  const nowSec = performance.now() * 0.001;
   const greenTactical = terrain.getTacticalPoints('green');
   const redTactical = terrain.getTacticalPoints('red');
+
+  let aliveGreen = 0;
+  let aliveRed = 0;
+  for (const p of participants) {
+    if (!p.isAlive) continue;
+    if (p.team === 'green') aliveGreen++;
+    else aliveRed++;
+  }
 
   for (let idx = 0; idx < participants.length; idx++) {
     const bot = participants[idx];
@@ -113,6 +81,7 @@ export function updateBotAI(
     const botDef = bot.tankDef;
     const gun = botDef.guns.find((g) => g.id === botDef.installedGunId) || botDef.guns[0];
     const isSPG = bot.aiRole === 'spg' || botDef.tankClass === 'spg';
+    const isCasemate = isSPG || botDef.tankClass === 'destroyer';
 
     // Reload tick (affected by Ammo Rack & Loader)
     let reloadDur = gun.reloadTime;
@@ -122,13 +91,22 @@ export function updateBotAI(
       bot.reloadProgress = Math.min(1.0, bot.reloadProgress + dt / reloadDur);
     }
 
+    if (bot.aiActionTimer !== undefined) {
+      bot.aiActionTimer = Math.max(0, bot.aiActionTimer - dt);
+    } else {
+      bot.aiActionTimer = 0;
+    }
+
     const tactical = bot.team === 'green' ? greenTactical : redTactical;
     const homeBase = bot.team === 'green' ? mapData.greenBase : mapData.redBase;
     const enemyBase = bot.team === 'green' ? mapData.redBase : mapData.greenBase;
+    const homeCapProgress = bot.team === 'green' ? redCaptureProgress : greenCaptureProgress;
+    const aliveEnemies = bot.team === 'green' ? aliveRed : aliveGreen;
     const lane = bot.aiLane || 'center';
 
-    // Select spotted target prioritizing clear LOS (or highest threat/damage opportunity for SPG)
+    // Select spotted target prioritizing clear LOS (or highest opportunity for SPG)
     let bestTarget: BattleParticipant | null = null;
+    let bestTargetClear = false;
     let bestScore = Infinity;
     let minTargetDist = Infinity;
 
@@ -138,159 +116,214 @@ export function updateBotAI(
 
       const dist = Math.hypot(candidate.x - bot.x, candidate.z - bot.z);
       if (isSPG) {
-        if (dist > 780) continue;
-        // SPG prefers slower heavy targets / low HP finishers
+        if (dist > 780 || dist < 45) continue;
         const speedPenalty = Math.abs(candidate.speed) * 14;
         const score = dist * 0.35 + speedPenalty + candidate.currentHP * 0.08;
         if (score < bestScore) {
           bestScore = score;
           minTargetDist = dist;
           bestTarget = candidate;
+          bestTargetClear = true;
         }
       } else {
         const clear = hasClearShot(bot, candidate, terrain);
         const hpRatio = candidate.currentHP / Math.max(1, candidate.maxHP);
-        const score = (clear ? dist : dist + 185) + hpRatio * 45;
+        const score = (clear ? dist : dist + 195) + hpRatio * 45;
         if (score < bestScore) {
           bestScore = score;
           minTargetDist = dist;
           bestTarget = candidate;
+          bestTargetClear = clear;
         }
       }
     }
 
     bot.aiTargetId = bestTarget ? bestTarget.id : null;
     const hpRatio = bot.currentHP / Math.max(1, bot.maxHP);
-    if (hpRatio < 0.32 && !isSPG) {
+    if (hpRatio < 0.28 && !isSPG) {
       bot.aiRetreating = true;
     } else if (hpRatio > 0.5) {
       bot.aiRetreating = false;
     }
 
-    // Choose lane anchor position from map tactical network
     const botSeed = bot.id.charCodeAt(bot.id.length - 1) + idx * 7;
     const findSpot = (list: Array<{ x: number; z: number; lane: string }>) =>
       list.find((s) => s.lane === lane) || list[botSeed % list.length];
 
-    let targetNavX = enemyBase.x;
-    let targetNavZ = enemyBase.z;
+    // Deterministic capture point inside enemy base circle so bots spread and stay in cap
+    const capAngle = (botSeed * 2.39996) % (Math.PI * 2);
+    const capRad = 8 + (botSeed % 3) * 9;
+    const enemyCapX = enemyBase.x + Math.cos(capAngle) * capRad;
+    const enemyCapZ = enemyBase.z + Math.sin(capAngle) * capRad;
+
+    const distToHome = Math.hypot(bot.x - homeBase.x, bot.z - homeBase.z);
+    const distToEnemyBase = Math.hypot(bot.x - enemyBase.x, bot.z - enemyBase.z);
+
+    let targetNavX = enemyCapX;
+    let targetNavZ = enemyCapZ;
     let holdPosition = false;
     let angleHullForArmor = false;
     let reversePeekThrottle = 0;
 
-    if (isSPG) {
+    // 1. PRIORITY BASE DEFENSE: rush back to reset enemy capture if our base is contested
+    const mustDefendHomeBase =
+      !isSPG &&
+      homeCapProgress > 12 &&
+      (distToHome < 540 || bot.aiRole === 'scout' || bot.aiRole === 'flanker');
+
+    if (mustDefendHomeBase) {
+      const capperNearHome =
+        bestTarget && Math.hypot(bestTarget.x - homeBase.x, bestTarget.z - homeBase.z) <= homeBase.radius + 35;
+      if (capperNearHome && bestTarget && bestTargetClear && minTargetDist < 220) {
+        holdPosition = true;
+        targetNavX = bestTarget.x;
+        targetNavZ = bestTarget.z;
+      } else {
+        targetNavX = homeBase.x + Math.cos(capAngle) * 14;
+        targetNavZ = homeBase.z + Math.sin(capAngle) * 14;
+      }
+    } else if (distToEnemyBase <= enemyBase.radius * 0.78 && !isSPG) {
+      // 2. INSIDE ENEMY BASE CIRCLE: stay inside circle to complete 100% capture!
+      if (bestTarget && bestTargetClear && minTargetDist < 180) {
+        holdPosition = true;
+        angleHullForArmor = bot.aiRole === 'brawler';
+        targetNavX = bestTarget.x;
+        targetNavZ = bestTarget.z;
+      } else {
+        holdPosition = true;
+        targetNavX = enemyBase.x;
+        targetNavZ = enemyBase.z;
+      }
+    } else if (isSPG) {
       const nest = findSpot(tactical.artyNests);
       const distToNest = Math.hypot(nest.x - bot.x, nest.z - bot.z);
-      if (bestTarget && minTargetDist < 140) {
-        // Enemy flanker broke through! Evade toward far corner of base
+      if (bestTarget && minTargetDist < 130) {
+        // Flanker got close to SPG — relocate away toward base corner
         const awayAngle = Math.atan2(bot.x - bestTarget.x, bot.z - bestTarget.z);
-        targetNavX = bot.x + Math.sin(awayAngle) * 120;
-        targetNavZ = bot.z + Math.cos(awayAngle) * 120;
-      } else if (distToNest > 12) {
+        targetNavX = bot.x + Math.sin(awayAngle) * 110;
+        targetNavZ = bot.z + Math.cos(awayAngle) * 110;
+      } else if (distToNest > 14) {
         targetNavX = nest.x;
         targetNavZ = nest.z;
       } else {
         holdPosition = true;
-        if (bestTarget) {
-          targetNavX = bestTarget.x;
-          targetNavZ = bestTarget.z;
-        } else {
-          targetNavX = enemyBase.x;
-          targetNavZ = enemyBase.z;
-        }
+        targetNavX = bestTarget ? bestTarget.x : enemyBase.x;
+        targetNavZ = bestTarget ? bestTarget.z : enemyBase.z;
       }
     } else if (bot.aiRole === 'sniper') {
       const bushSpot = findSpot(tactical.sniperSpots);
       const distToBush = Math.hypot(bushSpot.x - bot.x, bushSpot.z - bot.z);
 
-      if (bestTarget && minTargetDist < 110) {
-        // Enemy too close — pull back behind sniper line
+      if (aliveEnemies <= 5 && (!bestTarget || !bestTargetClear)) {
+        // Late-game cleanup: push enemy base to secure victory
+        targetNavX = enemyCapX;
+        targetNavZ = enemyCapZ;
+      } else if (bestTarget && minTargetDist < 95) {
         const awayAngle = Math.atan2(bot.x - bestTarget.x, bot.z - bestTarget.z);
-        targetNavX = bot.x + Math.sin(awayAngle) * 95;
-        targetNavZ = bot.z + Math.cos(awayAngle) * 95;
-      } else if (distToBush > 10 && (!bestTarget || !hasClearShot(bot, bestTarget, terrain))) {
-        targetNavX = bushSpot.x;
-        targetNavZ = bushSpot.z;
-      } else if (bestTarget && hasClearShot(bot, bestTarget, terrain)) {
-        // Sit concealed inside sniper bush!
+        targetNavX = bot.x + Math.sin(awayAngle) * 85;
+        targetNavZ = bot.z + Math.cos(awayAngle) * 85;
+      } else if (bestTarget && bestTargetClear) {
         holdPosition = true;
         targetNavX = bestTarget.x;
         targetNavZ = bestTarget.z;
-      } else {
+      } else if (distToBush > 12) {
         targetNavX = bushSpot.x;
         targetNavZ = bushSpot.z;
+      } else {
+        holdPosition = true;
+        targetNavX = enemyBase.x;
+        targetNavZ = enemyBase.z;
       }
     } else if (bot.aiRole === 'scout') {
-      const scoutSpot = findSpot(tactical.scoutSpots);
+      // Stable waypoint patrol loop (zero spinning/orbiting!)
+      const route = [...tactical.scoutSpots, { x: enemyCapX, z: enemyCapZ, lane: 'cap' }];
+      const wpIdx = (bot.aiWaypointIndex ?? (botSeed % tactical.scoutSpots.length)) % route.length;
+      const wp = route[wpIdx];
+
       if (bot.aiRetreating) {
         targetNavX = homeBase.x;
         targetNavZ = homeBase.z;
-      } else if (bestTarget && minTargetDist < 210) {
-        // Evasive high-speed weaving orbit for active scouting
-        const sideSign = botSeed % 2 === 0 ? 1 : -1;
-        const weave = Math.sin(nowSec * 1.35 + botSeed) * 0.45;
-        const orbitAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + sideSign * 1.15 + weave;
-        targetNavX = bot.x + Math.sin(orbitAngle) * 75;
-        targetNavZ = bot.z + Math.cos(orbitAngle) * 75;
+      } else if (aliveEnemies <= 7 && (!bestTarget || minTargetDist > 190)) {
+        targetNavX = enemyCapX;
+        targetNavZ = enemyCapZ;
+      } else if (bestTarget && minTargetDist < 75) {
+        // Too close to enemy gun — disengage toward next patrol anchor away from enemy
+        const awayAngle = Math.atan2(bot.x - bestTarget.x, bot.z - bestTarget.z);
+        targetNavX = bot.x + Math.sin(awayAngle) * 95;
+        targetNavZ = bot.z + Math.cos(awayAngle) * 95;
       } else {
-        targetNavX = scoutSpot.x + Math.sin(nowSec * 0.6 + botSeed) * 28;
-        targetNavZ = scoutSpot.z + Math.cos(nowSec * 0.6 + botSeed) * 28;
+        if (Math.hypot(wp.x - bot.x, wp.z - bot.z) < 26) {
+          bot.aiWaypointIndex = (wpIdx + 1) % route.length;
+        }
+        const nextWp = route[(bot.aiWaypointIndex ?? wpIdx) % route.length];
+        targetNavX = nextWp.x;
+        targetNavZ = nextWp.z;
       }
     } else {
       // Brawler (Heavy) & Flanker (Medium)
       const laneSpot = findSpot(tactical.brawlSpots);
       const distToSpot = Math.hypot(laneSpot.x - bot.x, laneSpot.z - bot.z);
 
-      if (bot.aiRetreating && bestTarget && minTargetDist < 150) {
+      if (bot.aiRetreating && bestTarget && minTargetDist < 140) {
         const awayAngle = Math.atan2(bot.x - bestTarget.x, bot.z - bestTarget.z);
         targetNavX = homeBase.x * 0.4 + (bot.x + Math.sin(awayAngle) * 80) * 0.6;
         targetNavZ = homeBase.z * 0.4 + (bot.z + Math.cos(awayAngle) * 80) * 0.6;
         angleHullForArmor = true;
-      } else if (bestTarget && hasClearShot(bot, bestTarget, terrain)) {
+      } else if (bestTarget && bestTargetClear) {
         if (bot.aiRole === 'brawler') {
-          if (minTargetDist < 75) {
-            // Peak-and-angle armor ("танкувати" бортом/ромбом ~32 deg!)
+          if (minTargetDist < 82) {
+            // Angle hull armor ~32 deg ("танкувати ромбом"); straight reverse when reloading close
             angleHullForArmor = true;
-            if (bot.reloadProgress < 0.68) {
+            if (bot.reloadProgress < 0.62 && minTargetDist < 55) {
               reversePeekThrottle = -0.42;
-            } else if (minTargetDist > 42) {
-              reversePeekThrottle = 0.38;
+            } else if (minTargetDist > 48) {
+              reversePeekThrottle = 0.35;
             } else {
               holdPosition = true;
             }
             targetNavX = bestTarget.x;
             targetNavZ = bestTarget.z;
           } else {
-            // Advance along flank lane toward target
-            targetNavX = bestTarget.x * 0.65 + laneSpot.x * 0.35;
-            targetNavZ = bestTarget.z * 0.65 + laneSpot.z * 0.35;
+            targetNavX = bestTarget.x * 0.68 + enemyCapX * 0.32;
+            targetNavZ = bestTarget.z * 0.68 + enemyCapZ * 0.32;
           }
         } else {
-          // Medium flanker circles wide around heavy engagements
-          const flankDir = botSeed % 2 === 0 ? 1 : -1;
-          const flankAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + flankDir * 0.65;
-          if (minTargetDist < 55) {
-            targetNavX = bot.x + Math.sin(flankAngle) * 65;
-            targetNavZ = bot.z + Math.cos(flankAngle) * 65;
+          // Medium flanker: pick a fixed world flank anchor refreshed every 4s (never spins in circles!)
+          const anchorReached =
+            bot.aiAnchorX !== undefined &&
+            bot.aiAnchorZ !== undefined &&
+            Math.hypot(bot.aiAnchorX - bot.x, bot.aiAnchorZ - bot.z) < 16;
+
+          if (bot.aiAnchorX === undefined || bot.aiAnchorZ === undefined || bot.aiActionTimer <= 0 || anchorReached) {
+            const flankDir = botSeed % 2 === 0 ? 1 : -1;
+            const approachAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + flankDir * 0.55;
+            const stepDist = minTargetDist < 50 ? 55 : Math.min(75, minTargetDist * 0.6);
+            bot.aiAnchorX = THREE.MathUtils.clamp(bot.x + Math.sin(approachAngle) * stepDist, -445, 445);
+            bot.aiAnchorZ = THREE.MathUtils.clamp(bot.z + Math.cos(approachAngle) * stepDist, -445, 445);
+            bot.aiActionTimer = 3.8;
+          }
+
+          if (minTargetDist < 42) {
+            holdPosition = true;
+            targetNavX = bestTarget.x;
+            targetNavZ = bestTarget.z;
           } else {
-            targetNavX = bestTarget.x * 0.55 + (bestTarget.x + Math.sin(flankAngle) * 55) * 0.45;
-            targetNavZ = bestTarget.z * 0.55 + (bestTarget.z + Math.cos(flankAngle) * 55) * 0.45;
+            targetNavX = bot.aiAnchorX;
+            targetNavZ = bot.aiAnchorZ;
           }
         }
-      } else if (bestTarget && !hasClearShot(bot, bestTarget, terrain)) {
-        // Maneuver toward lane position or around blocking building/hill to get a clear shot
-        const approachAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + (botSeed % 2 === 0 ? 0.48 : -0.48);
-        targetNavX = distToSpot > 65 ? laneSpot.x : bot.x + Math.sin(approachAngle) * 60;
-        targetNavZ = distToSpot > 65 ? laneSpot.z : bot.z + Math.cos(approachAngle) * 60;
+      } else if (bestTarget && !bestTargetClear && minTargetDist < 220) {
+        // Move steadily toward lane cover or target's flank to gain LOS
+        targetNavX = distToSpot > 50 && distToHome < 320 ? laneSpot.x : bestTarget.x;
+        targetNavZ = distToSpot > 50 && distToHome < 320 ? laneSpot.z : bestTarget.z;
       } else {
-        // Early battle march: take tactical lane cover first, then push enemy base
-        if (distToSpot > 24 && Math.hypot(bot.x - homeBase.x, bot.z - homeBase.z) < 360) {
+        // Advance through tactical lane spot toward enemy base capture zone
+        if (distToSpot > 28 && distToHome < 260) {
           targetNavX = laneSpot.x;
           targetNavZ = laneSpot.z;
         } else {
-          const laneSpread = lane === 'left' ? -75 : lane === 'right' ? 75 : 0;
-          targetNavX = enemyBase.x + laneSpread;
-          targetNavZ = enemyBase.z;
+          targetNavX = enemyCapX;
+          targetNavZ = enemyCapZ;
         }
       }
     }
@@ -299,17 +332,17 @@ export function updateBotAI(
     targetNavX = THREE.MathUtils.clamp(targetNavX, -455, 455);
     targetNavZ = THREE.MathUtils.clamp(targetNavZ, -455, 455);
 
-    // Friendly Anti-Clumping Separation Force (keeps allied bots spread >= 15m apart!)
+    // Friendly Anti-Clumping Separation Force (keeps allied bots spread apart)
     let sepX = 0;
     let sepZ = 0;
-    if (!holdPosition) {
+    if (!holdPosition && reversePeekThrottle === 0) {
       for (const ally of participants) {
         if (ally === bot || !ally.isAlive || ally.team !== bot.team) continue;
         const dx = bot.x - ally.x;
         const dz = bot.z - ally.z;
         const d = Math.hypot(dx, dz);
-        if (d > 0.01 && d < 16.5) {
-          const push = ((16.5 - d) / 16.5) * 32;
+        if (d > 0.01 && d < 15.5) {
+          const push = ((15.5 - d) / 15.5) * 28;
           sepX += (dx / d) * push;
           sepZ += (dz / d) * push;
         }
@@ -319,40 +352,54 @@ export function updateBotAI(
     const navDirX = targetNavX - bot.x + sepX;
     const navDirZ = targetNavZ - bot.z + sepZ;
 
-    // Desired hull orientation (Brawlers angle ~32 deg = 0.56 rad for armor deflection!)
+    // Desired hull orientation
     let desiredAngle = Math.atan2(navDirX, navDirZ);
     if (angleHullForArmor && bestTarget) {
       const diamondSign = botSeed % 2 === 0 ? 1 : -1;
-      desiredAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + diamondSign * 0.56;
+      desiredAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + diamondSign * 0.54;
     }
 
-    let angleDiff = desiredAngle - bot.rotationY;
-    while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-    while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
+    // Casemates (TD / SPG) MUST turn hull toward bestTarget when target is outside horizontal gun arc!
+    let casemateNeedsHullTurn = false;
+    if (isCasemate && bestTarget && (isSPG || bestTargetClear)) {
+      const targetWorldAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z);
+      const rel = Math.abs(wrapAngle(targetWorldAngle - bot.rotationY));
+      if (rel > (isSPG ? 0.44 : 0.24)) {
+        casemateNeedsHullTurn = true;
+        desiredAngle = targetWorldAngle;
+      }
+    }
 
-    let steerInput = THREE.MathUtils.clamp(angleDiff * 2.1, -1, 1);
-    let throttleInput = Math.abs(angleDiff) < 0.85 ? 0.92 : 0.28;
+    const angleDiff = wrapAngle(desiredAngle - bot.rotationY);
+
+    let steerInput = THREE.MathUtils.clamp(angleDiff * 2.0, -1, 1);
+    // Pivot in place when sharp turn > 80 deg so bots don't carve big circles!
+    let throttleInput =
+      Math.abs(angleDiff) > 1.4 ? 0.05 : Math.abs(angleDiff) < 0.72 ? 0.94 : 0.38;
 
     if (holdPosition) {
       throttleInput = 0;
-      if (isSPG || botDef.tankClass === 'destroyer') {
-        // Keep casemate/SPG hull aligned within gun arc
-        steerInput = Math.abs(angleDiff) > 0.22 ? THREE.MathUtils.clamp(angleDiff * 2.0, -1, 1) : 0;
+      if (casemateNeedsHullTurn) {
+        steerInput = Math.abs(angleDiff) > 0.14 ? THREE.MathUtils.clamp(angleDiff * 2.2, -1, 1) : 0;
+      } else if (angleHullForArmor && bestTarget) {
+        steerInput = Math.abs(angleDiff) > 0.24 ? THREE.MathUtils.clamp(angleDiff * 1.6, -1, 1) : 0;
       } else {
         steerInput = 0;
       }
     } else if (reversePeekThrottle !== 0) {
       throttleInput = reversePeekThrottle;
+      // Zero steer when reversing straight back so tankPhysics reverse-steer inversion won't spin bot!
+      steerInput = reversePeekThrottle < 0 ? 0 : Math.abs(angleDiff) > 0.2 ? steerInput : 0;
     } else {
       // 3-Feeler Obstacle Avoidance (houses, hangars, bunkers, rocks)
       const botRadius = botDef.hullWidth * 0.64;
-      const aheadDist = 10.5;
+      const aheadDist = 11.0;
       const probeAheadX = bot.x + Math.sin(bot.rotationY) * aheadDist;
       const probeAheadZ = bot.z + Math.cos(bot.rotationY) * aheadDist;
 
       if (checkObstaclePointCollision(probeAheadX, probeAheadZ, botRadius, terrain)) {
-        const leftAngle = bot.rotationY + 0.72;
-        const rightAngle = bot.rotationY - 0.72;
+        const leftAngle = bot.rotationY + 0.78;
+        const rightAngle = bot.rotationY - 0.78;
         const leftBlocked = checkObstaclePointCollision(
           bot.x + Math.sin(leftAngle) * aheadDist,
           bot.z + Math.cos(leftAngle) * aheadDist,
@@ -368,13 +415,17 @@ export function updateBotAI(
 
         if (!leftBlocked && rightBlocked) {
           steerInput = 1;
-          throttleInput = 0.55;
+          throttleInput = 0.52;
         } else if (!rightBlocked && leftBlocked) {
           steerInput = -1;
-          throttleInput = 0.55;
-        } else {
+          throttleInput = 0.52;
+        } else if (!leftBlocked && !rightBlocked) {
           steerInput = angleDiff >= 0 ? 1 : -1;
-          throttleInput = leftBlocked && rightBlocked ? -0.45 : 0.45;
+          throttleInput = 0.45;
+        } else {
+          // Both front feelers blocked: back straight clear cleanly (no reverse-steering donut!)
+          steerInput = 0;
+          throttleInput = -0.5;
         }
       }
     }
@@ -384,14 +435,13 @@ export function updateBotAI(
     // Turret traverse & slope-compensated gun elevation (plus indirect-fire ballistics for SPG)
     if (bestTarget) {
       const targetWorldAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z);
-      let turretRelativeAngle = targetWorldAngle - bot.rotationY;
-      while (turretRelativeAngle > Math.PI) turretRelativeAngle -= Math.PI * 2;
-      while (turretRelativeAngle < -Math.PI) turretRelativeAngle += Math.PI * 2;
+      const rawRelAngle = wrapAngle(targetWorldAngle - bot.rotationY);
+      let targetTurretAngle = rawRelAngle;
 
       if (botDef.tankClass === 'destroyer') {
-        turretRelativeAngle = THREE.MathUtils.clamp(turretRelativeAngle, -0.32, 0.32);
+        targetTurretAngle = THREE.MathUtils.clamp(rawRelAngle, -0.32, 0.32);
       } else if (isSPG) {
-        turretRelativeAngle = THREE.MathUtils.clamp(turretRelativeAngle, -0.55, 0.55);
+        targetTurretAngle = THREE.MathUtils.clamp(rawRelAngle, -0.55, 0.55);
       }
 
       const installedTurret =
@@ -399,9 +449,12 @@ export function updateBotAI(
       const turretMult = bot.modules.turretRing === 'damaged' ? 0.45 : 1.0;
       const turretTurnSpeed =
         THREE.MathUtils.degToRad(installedTurret.traverseSpeed || 32) * turretMult * dt;
-      const diff = turretRelativeAngle - bot.turretRotationY;
-      if (Math.abs(diff) > 0.02) {
-        bot.turretRotationY += Math.sign(diff) * Math.min(Math.abs(diff), turretTurnSpeed);
+      const clampedDiff = wrapAngle(targetTurretAngle - bot.turretRotationY);
+      if (Math.abs(clampedDiff) > 0.005) {
+        bot.turretRotationY = wrapAngle(
+          bot.turretRotationY +
+            Math.sign(clampedDiff) * Math.min(Math.abs(clampedDiff), turretTurnSpeed)
+        );
       }
 
       meshBundle.rootGroup.position.set(bot.x, bot.y, bot.z);
@@ -417,9 +470,9 @@ export function updateBotAI(
       const dx = _localAim.x - meshBundle.mantletGroup.position.x;
       const horizDist = Math.max(1.0, Math.hypot(dx, dz));
 
-      let desiredRotX = -Math.atan2(dy, horizDist);
+      const g = 9.81 * 1.45;
+      let desiredRotX: number;
       if (isSPG) {
-        const g = 9.81 * 1.45;
         const v = 118;
         const v2 = v * v;
         const disc = v2 * v2 - g * (g * horizDist * horizDist + 2 * dy * v2);
@@ -428,6 +481,11 @@ export function updateBotAI(
         } else {
           desiredRotX = -THREE.MathUtils.degToRad(45);
         }
+      } else {
+        const v = 205;
+        const tFlight = horizDist / v;
+        const dropComp = 0.5 * g * tFlight * tFlight;
+        desiredRotX = -Math.atan2(dy + dropComp, horizDist);
       }
 
       const minRotX = -THREE.MathUtils.degToRad(botDef.gunElevationDeg || 22);
@@ -435,16 +493,23 @@ export function updateBotAI(
       const clampedRotX = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
       bot.gunElevation = THREE.MathUtils.damp(bot.gunElevation, clampedRotX, 12, dt);
 
-      const ubnOk = Math.abs(desiredRotX - clampedRotX) < 0.08;
+      // CRITICAL FIX: Compare actual turretRotationY against UNCLAMPED rawRelAngle AND gunElevation against clampedRotX!
+      // Bots NEVER shoot unless turret & gun physically point at the enemy!
+      const rawYawErr = wrapAngle(rawRelAngle - bot.turretRotationY);
+      const yawAligned = Math.abs(rawYawErr) < (isSPG ? 0.085 : 0.075);
+      const ubnOk = Math.abs(desiredRotX - clampedRotX) < 0.055;
+      const pitchAligned = Math.abs(bot.gunElevation - clampedRotX) < 0.055;
+
       const canShoot = isSPG
-        ? Math.abs(diff) < 0.14 && ubnOk && minTargetDist > 60 && minTargetDist < 780
-        : Math.abs(diff) < 0.12 &&
+        ? yawAligned && ubnOk && pitchAligned && minTargetDist > 55 && minTargetDist < 780
+        : yawAligned &&
           ubnOk &&
+          pitchAligned &&
           minTargetDist < (bot.aiRole === 'sniper' ? 385 : 320) &&
-          hasClearShot(bot, bestTarget, terrain);
+          bestTargetClear;
 
       if (bot.reloadProgress >= 1.0 && canShoot) {
-        fireBotGun(bot, bestTarget, meshBundle, effects, ballistics, isSPG);
+        fireBotGun(bot, meshBundle, effects, ballistics, isSPG);
       }
     }
   }
@@ -452,7 +517,6 @@ export function updateBotAI(
 
 function fireBotGun(
   bot: BattleParticipant,
-  target: BattleParticipant,
   meshBundle: TankMeshBundle,
   effects: EffectsManager,
   ballistics: BallisticsSystem,
@@ -466,19 +530,14 @@ function fireBotGun(
   meshBundle.rootGroup.updateMatrixWorld(true);
 
   meshBundle.muzzlePoint.getWorldPosition(_muzzlePos);
+  meshBundle.mantletGroup.getWorldPosition(_localAim);
 
-  if (isSPG) {
-    // High-arc parabolic trajectory along elevated barrel
-    meshBundle.mantletGroup.getWorldPosition(_localAim);
-    _fireDir.subVectors(_muzzlePos, _localAim).normalize();
-  } else {
-    _targetCenter.set(target.x, target.y + 1.2, target.z);
-    _fireDir.subVectors(_targetCenter, _muzzlePos).normalize();
-  }
+  // ALWAYS fire strictly along actual 3D barrel vector — never warp shot sideways!
+  _fireDir.subVectors(_muzzlePos, _localAim).normalize();
 
-  const gunSpread = bot.modules.gun !== 'intact' ? 0.085 : isSPG ? 0.048 : 0.036;
+  const gunSpread = bot.modules.gun !== 'intact' ? 0.08 : isSPG ? 0.044 : 0.032;
   _fireDir.x += (Math.random() - 0.5) * gunSpread;
-  _fireDir.y += (Math.random() - 0.5) * (gunSpread * 0.75);
+  _fireDir.y += (Math.random() - 0.5) * (gunSpread * 0.7);
   _fireDir.z += (Math.random() - 0.5) * gunSpread;
   _fireDir.normalize();
 

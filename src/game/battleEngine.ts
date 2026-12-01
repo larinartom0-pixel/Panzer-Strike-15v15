@@ -71,6 +71,8 @@ export class BattleEngine {
   private wasSpgMode: boolean = false;
   public aimTargetPoint: THREE.Vector3 = new THREE.Vector3();
   public isAimBlockedByUBN: boolean = false;
+  public isGunAiming: boolean = false;
+  public isOutsideGunArc: boolean = false;
   public penetrationIndicator: 'green' | 'orange' | 'red' | 'none' = 'none';
   public targetTankName: string = '';
   public currentDispersion: number = 0.35;
@@ -454,7 +456,9 @@ export class BattleEngine {
       this.mapData,
       this.effects,
       this.ballistics,
-      this.physicsCallbacks
+      this.physicsCallbacks,
+      this.greenCaptureProgress,
+      this.redCaptureProgress
     );
 
     // 4. 4-Corner Suspension, Slope Pitch/Roll & Rollover Physics
@@ -644,15 +648,25 @@ export class BattleEngine {
 
     const gunDmgMult = this.player.modules.gun !== 'intact' ? 1.85 : 1.0;
     const gunnerMult = this.player.crew.gunner === 'injured' ? 1.35 : 1.0;
-    const isStationary = Math.abs(this.player.speed) < 0.25 && Math.abs(turnInput) < 0.05;
+    const isSPG = tankDef.tankClass === 'spg';
+    const isMovingOrTurning =
+      Math.abs(this.player.speed) >= 0.25 ||
+      Math.abs(turnInput) >= 0.05 ||
+      Math.abs(this.player.currentTurnSpeed) >= 0.06;
     const baseDisp = installedGun.dispersion * gunDmgMult * gunnerMult;
-    const targetDispersion = isStationary ? baseDisp : baseDisp * 2.15;
+    let targetDispersion = baseDisp;
+    if (isMovingOrTurning) {
+      targetDispersion *= isSPG ? 3.2 : 2.2;
+    } else if (this.isGunAiming || this.isOutsideGunArc) {
+      targetDispersion *= isSPG ? 2.4 : 1.7;
+    }
 
-    const aimSpeed = this.player.crew.gunner === 'injured' ? 1.7 : 2.8;
+    const baseAimSpeed = isSPG ? 1.35 : 2.8;
+    const aimSpeed = this.player.crew.gunner === 'injured' ? baseAimSpeed * 0.62 : baseAimSpeed;
     this.currentDispersion = THREE.MathUtils.damp(
       this.currentDispersion,
       targetDispersion,
-      isStationary ? aimSpeed : 7.5,
+      isMovingOrTurning ? 7.5 : aimSpeed,
       dt
     );
   }
@@ -670,6 +684,19 @@ export class BattleEngine {
     const gun = tankDef.guns.find((g) => g.id === tankDef.installedGunId) || tankDef.guns[0];
 
     const currentShellType = this.player.activeShell;
+    const isSPG = tankDef.tankClass === 'spg';
+
+    // SPG cannot fire blind indirect rounds while barrel is far off-sector or still slewing wildly
+    if (isSPG && (this.isOutsideGunArc || this.isGunAiming) && this.isSniperMode) {
+      this.effects.addBattleRibbon(
+        'crit',
+        this.isOutsideGunArc
+          ? 'САУ: Поверніть корпус [A/D] до цілі!'
+          : 'САУ: Зачекайте наведення ствола!'
+      );
+      return;
+    }
+
     if (this.player.shellsRemaining[currentShellType] <= 0) return;
 
     this.player.shellsRemaining[currentShellType]--;
@@ -683,7 +710,6 @@ export class BattleEngine {
     const barrelDir = this._v3.subVectors(this._v1, this._v2).normalize();
     const fireDir = this._v4;
 
-    const isSPG = tankDef.tankClass === 'spg';
     const shellVelocity = isSPG
       ? 118
       : currentShellType === 'APCR'
@@ -692,16 +718,11 @@ export class BattleEngine {
       ? 165
       : 210;
 
-    if (isSPG && !this.isAimBlockedByUBN) {
-      // Indirect ballistic arc shot aimed at overhead SPG marker
-      fireDir.copy(barrelDir);
-    } else if (!this.isAimBlockedByUBN) {
-      fireDir.subVectors(this.aimTargetPoint, this._v1).normalize();
-    } else {
-      fireDir.copy(barrelDir);
-    }
+    // ALWAYS fire physically along the actual 3D barrel vector — never warp shot to crosshair!
+    fireDir.copy(barrelDir);
 
-    const spreadScale = this.currentDispersion * (isSPG ? 0.045 : 0.032);
+    const spreadMult = this.isGunAiming || this.isOutsideGunArc ? 1.65 : 1.0;
+    const spreadScale = this.currentDispersion * (isSPG ? 0.045 : 0.028) * spreadMult;
     fireDir.x += (Math.random() - 0.5) * spreadScale;
     fireDir.y += (Math.random() - 0.5) * spreadScale;
     fireDir.z += (Math.random() - 0.5) * spreadScale;
@@ -875,6 +896,8 @@ export class BattleEngine {
       this.targetTankName = '';
       this.penetrationIndicator = 'none';
       this.isAimBlockedByUBN = false;
+      this.isGunAiming = false;
+      this.isOutsideGunArc = false;
 
       const curSpec = this.spectatingTargetId
         ? this.participants.find((p) => p.id === this.spectatingTargetId)
@@ -1026,23 +1049,36 @@ export class BattleEngine {
     playerMesh.rootGroup.updateMatrixWorld(true);
     const localAimInHull = playerMesh.hullGroup.worldToLocal(this._v2.copy(this.aimTargetPoint));
     const turretOffset = playerMesh.turretGroup.position;
-    let targetRelAngle = Math.atan2(
+    const rawRelAngle = Math.atan2(
       localAimInHull.x - turretOffset.x,
       localAimInHull.z - turretOffset.z
     );
 
+    let targetRelAngle = rawRelAngle;
+    this.isOutsideGunArc = false;
     if (tankDef.tankClass === 'destroyer') {
-      targetRelAngle = THREE.MathUtils.clamp(targetRelAngle, -0.32, 0.32);
+      targetRelAngle = THREE.MathUtils.clamp(rawRelAngle, -0.32, 0.32);
+      this.isOutsideGunArc = Math.abs(rawRelAngle - targetRelAngle) > 0.015;
     } else if (isSPG) {
-      targetRelAngle = THREE.MathUtils.clamp(targetRelAngle, -0.58, 0.58);
+      targetRelAngle = THREE.MathUtils.clamp(rawRelAngle, -0.58, 0.58);
+      this.isOutsideGunArc = Math.abs(rawRelAngle - targetRelAngle) > 0.015;
     }
 
-    const yawDiff = targetRelAngle - this.player.turretRotationY;
-    const rateMult = this.isSniperMode ? 1.4 : 1.0;
+    let yawDiff = targetRelAngle - this.player.turretRotationY;
+    while (yawDiff > Math.PI) yawDiff -= Math.PI * 2;
+    while (yawDiff < -Math.PI) yawDiff += Math.PI * 2;
+
+    const rateMult = this.isSniperMode && !isSPG ? 1.35 : 1.0;
     if (Math.abs(yawDiff) > 0.003) {
       this.player.turretRotationY +=
         Math.sign(yawDiff) * Math.min(Math.abs(yawDiff), turretTraverseRate * rateMult * dt);
+      while (this.player.turretRotationY > Math.PI) this.player.turretRotationY -= Math.PI * 2;
+      while (this.player.turretRotationY < -Math.PI) this.player.turretRotationY += Math.PI * 2;
     }
+
+    let unclampedYawErr = rawRelAngle - this.player.turretRotationY;
+    while (unclampedYawErr > Math.PI) unclampedYawErr -= Math.PI * 2;
+    while (unclampedYawErr < -Math.PI) unclampedYawErr += Math.PI * 2;
 
     playerMesh.turretGroup.rotation.y = this.player.turretRotationY;
     playerMesh.rootGroup.updateMatrixWorld(true);
@@ -1053,10 +1089,10 @@ export class BattleEngine {
     const dx = localAimInTurret.x - playerMesh.mantletGroup.position.x;
     const horizDist = Math.max(1.0, Math.hypot(dx, dz));
 
-    let desiredRotX = -Math.atan2(dy, horizDist);
+    const g = 9.81 * 1.45;
+    let desiredRotX: number;
     if (isSPG) {
-      // Solve exact indirect-fire parabolic elevation angle for v = 118 m/s & g = 9.81 * 1.45
-      const g = 9.81 * 1.45;
+      // Solve exact indirect-fire parabolic elevation angle for v = 118 m/s
       const v = 118;
       const v2 = v * v;
       const disc = v2 * v2 - g * (g * horizDist * horizDist + 2 * dy * v2);
@@ -1066,17 +1102,28 @@ export class BattleEngine {
       } else {
         desiredRotX = -THREE.MathUtils.degToRad(45);
       }
+    } else {
+      // Compensate ballistic gravity drop so aligned barrel lands directly on aimTargetPoint
+      const curShell = this.player.activeShell;
+      const v = curShell === 'APCR' ? 265 : curShell === 'HE' ? 165 : 210;
+      const tFlight = horizDist / v;
+      const dropComp = 0.5 * g * tFlight * tFlight;
+      desiredRotX = -Math.atan2(dy + dropComp, horizDist);
     }
 
     const clampedRotX = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
-    this.isAimBlockedByUBN = Math.abs(desiredRotX - clampedRotX) > 0.02 || (isSPG && Math.abs(yawDiff) > 0.14);
+    this.isAimBlockedByUBN = Math.abs(desiredRotX - clampedRotX) > 0.025;
     this.player.gunElevation = THREE.MathUtils.damp(
       this.player.gunElevation,
       clampedRotX,
-      this.isSniperMode ? 18 : 14,
+      isSPG ? 7.5 : this.isSniperMode ? 18 : 14,
       dt
     );
     playerMesh.mantletGroup.rotation.x = this.player.gunElevation;
+
+    this.isGunAiming =
+      Math.abs(unclampedYawErr) > (isSPG ? 0.055 : 0.045) ||
+      Math.abs(clampedRotX - this.player.gunElevation) > (isSPG ? 0.04 : 0.035);
 
     this.updatePenetrationIndicator();
   }
@@ -1179,7 +1226,7 @@ export class BattleEngine {
       const isScoutClass =
         tank.tankDef.tankClass === 'wheeled' || tank.tankDef.tankClass === 'light';
       const isStationary = Math.abs(tank.speed) < 0.4;
-      const camoReduction =
+      const baseCamo =
         (inBush ? 0.34 : 0) +
         (hasCamoNet && isStationary ? 0.16 : 0) +
         (isScoutClass ? 0.18 : tank.tankDef.tankClass === 'destroyer' ? 0.14 : 0);
@@ -1195,19 +1242,32 @@ export class BattleEngine {
           : obsTurret.viewRange * (observer.tankDef.equippedGear.includes('optics') ? 1.12 : 1.0);
         if (observer.modules.optics === 'damaged') rawView *= 0.65;
 
-        const effectiveView = Math.max(50, rawView * (1 - camoReduction));
         const dist = Math.hypot(tank.x - observer.x, tank.z - observer.z);
+        if (dist > rawView) continue;
+
+        // Intermediate concealment bushes reduce spotting range (unless point-blank < 35m)
+        const bushesBetween =
+          dist > 35 ? this.terrain.countBushesBetween(observer.x, observer.z, tank.x, tank.z) : 0;
+        const camoReduction = Math.min(0.72, baseCamo + bushesBetween * 0.14);
+        const effectiveView = Math.max(40, rawView * (1 - camoReduction));
 
         if (dist <= effectiveView) {
-          const midX = (tank.x + observer.x) * 0.5;
-          const midZ = (tank.z + observer.z) * 0.5;
-          const midGroundY = this.terrain.getHeight(midX, midZ);
-          const lineY = (tank.y + observer.y) * 0.5 + 1.4;
+          // Real Line-of-Sight: solid buildings, bunkers, rocks, and terrain ridges block spotting
+          const hasLOS =
+            dist < 14 ||
+            this.terrain.hasLineOfSight(
+              observer.x,
+              observer.y + 1.9,
+              observer.z,
+              tank.x,
+              tank.y + 1.5,
+              tank.z
+            );
 
-          if (dist < 55 || midGroundY < lineY + 4.2) {
+          if (hasLOS) {
             const wasSpotted = tank.isSpotted;
             tank.isSpotted = true;
-            tank.spotTimer = 8.5;
+            tank.spotTimer = 7.5;
 
             if (!wasSpotted && observer.isPlayer && tank.team === 'red') {
               this.player.spottedCount++;
