@@ -7,7 +7,7 @@ import React, { useState, useEffect } from 'react';
 import { BattleEngine } from '../game/battleEngine.ts';
 import { ShellType } from '../types.ts';
 import { soundEngine } from '../game/audio.ts';
-import { Shield, Crosshair, Wrench, Flame, Eye, Volume2, VolumeX, Users, Zap, Map as MapIcon, ChevronDown, ChevronUp, Monitor, Smartphone, Lock, Unlock } from 'lucide-react';
+import { Shield, Crosshair, Wrench, Flame, Eye, Volume2, VolumeX, Users, Zap, Map as MapIcon, ChevronDown, ChevronUp, ChevronLeft, ChevronRight, Monitor, Smartphone, Lock, Unlock, Skull } from 'lucide-react';
 import { detectDevice } from '../utils/device.ts';
 import { MobileControls } from './MobileControls.tsx';
 
@@ -207,7 +207,7 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
               </div>
             )}
             {engine.redCaptureProgress > 0 && (
-              <div className="bg-rose-950/95 border border-rose-600 rounded px-2.5 py-0.5 flex items-center gap-2 animate-bounce">
+              <div className="bg-rose-950/95 border border-rose-600 rounded px-2.5 py-0.5 flex items-center gap-2">
                 <span className="text-[10px] sm:text-xs font-bold text-rose-300">НАША БАЗА:</span>
                 <span className="text-xs sm:text-sm font-black tabular-nums text-white">
                   {Math.round(engine.redCaptureProgress)}%
@@ -309,78 +309,150 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
         </button>
       </div>
 
-      {/* 2. DYNAMIC CROSSHAIR & RETICLE (Exact concentric center screen) */}
-      <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
-        <div className="relative w-0 h-0 flex items-center justify-center">
-          {/* Dynamic Dispersion Circle (aiming bloom) centered */}
-          <div
-            className="absolute rounded-full border border-dashed border-emerald-400/70 pointer-events-none transition-all duration-75"
-            style={{
-              width: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
-              height: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
-            }}
-          />
+      {/* 2. DYNAMIC CROSSHAIR & RETICLE (Only when player is alive) */}
+      {player && player.isAlive ? (
+        <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+          <div className="relative w-0 h-0 flex items-center justify-center">
+            {/* Dynamic Dispersion Circle (aiming bloom) centered */}
+            <div
+              className="absolute rounded-full border border-dashed border-emerald-400/70 pointer-events-none transition-all duration-75"
+              style={{
+                width: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
+                height: `${Math.max(16, Math.min(54, engine.currentDispersion * 65))}px`,
+              }}
+            />
 
-          {/* Crosshair lines - compact WoT style */}
-          <div className="absolute w-3.5 h-[1.5px] -left-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
-          <div className="absolute w-3.5 h-[1.5px] -right-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
-          <div className="absolute h-3.5 w-[1.5px] -top-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
-          <div className="absolute h-3.5 w-[1.5px] -bottom-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
+            {/* Crosshair lines - compact WoT style */}
+            <div className="absolute w-3.5 h-[1.5px] -left-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
+            <div className="absolute w-3.5 h-[1.5px] -right-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
+            <div className="absolute h-3.5 w-[1.5px] -top-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
+            <div className="absolute h-3.5 w-[1.5px] -bottom-5 bg-emerald-400/90 shadow-[0_0_2px_black]" />
 
-          {/* Center Penetration Marker with Armor Indicator */}
-          <div
-            className={`w-2.5 h-2.5 rounded-full border border-black transition-colors duration-100 ${
-              engine.penetrationIndicator === 'green'
-                ? 'bg-emerald-400 shadow-[0_0_10px_#10b981]'
-                : engine.penetrationIndicator === 'orange'
-                ? 'bg-amber-400 shadow-[0_0_10px_#f59e0b]'
-                : engine.penetrationIndicator === 'red'
-                ? 'bg-rose-500 shadow-[0_0_10px_#ef4444]'
-                : 'bg-emerald-400/50'
-            }`}
-          />
+            {/* Center Penetration Marker with Armor Indicator */}
+            <div
+              className={`w-2.5 h-2.5 rounded-full border border-black transition-colors duration-100 ${
+                engine.penetrationIndicator === 'green'
+                  ? 'bg-emerald-400 shadow-[0_0_10px_#10b981]'
+                  : engine.penetrationIndicator === 'orange'
+                  ? 'bg-amber-400 shadow-[0_0_10px_#f59e0b]'
+                  : engine.penetrationIndicator === 'red'
+                  ? 'bg-rose-500 shadow-[0_0_10px_#ef4444]'
+                  : 'bg-emerald-400/50'
+              }`}
+            />
 
-          {/* Real-time Target Armor Zone Badge (Right below reticle) */}
-          {engine.targetTankName && (
-            <div className="absolute top-7 bg-neutral-950/90 border border-neutral-700/80 px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap shadow-xl flex items-center gap-1.5 animate-in fade-in duration-100">
-              <span
-                className={`w-2 h-2 rounded-full ${
-                  engine.penetrationIndicator === 'green'
-                    ? 'bg-emerald-400 shadow-[0_0_6px_#10b981]'
-                    : engine.penetrationIndicator === 'orange'
-                    ? 'bg-amber-400 shadow-[0_0_6px_#f59e0b]'
-                    : 'bg-rose-500 shadow-[0_0_6px_#ef4444]'
-                }`}
-              />
-              <span className="text-white">{engine.targetTankName}</span>
+            {/* Real-time Target Armor Zone Badge (Right below reticle) */}
+            {engine.targetTankName && (
+              <div className="absolute top-7 bg-neutral-950/90 border border-neutral-700/80 px-2 py-0.5 rounded text-[10px] font-bold whitespace-nowrap shadow-xl flex items-center gap-1.5 animate-in fade-in duration-100">
+                <span
+                  className={`w-2 h-2 rounded-full ${
+                    engine.penetrationIndicator === 'green'
+                      ? 'bg-emerald-400 shadow-[0_0_6px_#10b981]'
+                      : engine.penetrationIndicator === 'orange'
+                      ? 'bg-amber-400 shadow-[0_0_6px_#f59e0b]'
+                      : 'bg-rose-500 shadow-[0_0_6px_#ef4444]'
+                  }`}
+                />
+                <span className="text-white">{engine.targetTankName}</span>
+              </div>
+            )}
+
+            {/* Reload Circular Progress Ring around Reticle */}
+            {player.reloadProgress < 1.0 && (
+              <div className="absolute -bottom-8 text-[10px] font-mono font-bold text-amber-300 bg-neutral-950/85 px-1.5 py-0.5 rounded border border-amber-500/40 whitespace-nowrap shadow">
+                ЗАРЯДКА: {Math.round(player.reloadProgress * 100)}%
+              </div>
+            )}
+
+            {/* Sniper / Artillery Strategic Mode indicator */}
+            {engine.isSniperMode && (
+              <div className="absolute -top-8 text-[10px] font-bold tracking-wider text-emerald-400 bg-black/85 px-2 py-0.5 rounded border border-emerald-500/80 whitespace-nowrap shadow">
+                {player.tankDef.tankClass === 'spg'
+                  ? `АРТИЛЕРІЯ [ОГЛЯД x${engine.sniperZoomLevel}]`
+                  : `СНАЙПЕР [x${engine.sniperZoomLevel}]`}
+              </div>
+            )}
+
+            {/* Sixth Sense (Spotted Alert) */}
+            {player.isSpotted && (
+              <div className="absolute -top-14 flex items-center gap-1 text-[10px] font-black tracking-wider text-amber-300 bg-amber-950/90 px-2 py-0.5 rounded border border-amber-400 shadow-lg whitespace-nowrap">
+                <Eye className="w-3 h-3 text-amber-400" />
+                <span>ВИЯВЛЕНО!</span>
+              </div>
+            )}
+
+            {/* Gun Depression / Elevation Limit Indicator (УВН) */}
+            {engine.isAimBlockedByUBN && (
+              <div className="absolute left-7 top-0 text-[9px] font-bold tracking-wider text-amber-300 bg-neutral-950/90 px-1.5 py-0.5 rounded border border-amber-500/70 whitespace-nowrap">
+                УВН
+              </div>
+            )}
+          </div>
+        </div>
+      ) : player && !player.isAlive ? (
+        /* POSTMORTEM SPECTATOR BANNER */
+        <div className="absolute top-16 sm:top-20 left-1/2 -translate-x-1/2 flex flex-col items-center gap-1.5 pointer-events-auto z-30 max-w-[92vw]">
+          <div className="bg-neutral-950/95 border border-rose-500/80 rounded-xl px-4 py-2 shadow-2xl flex flex-wrap items-center justify-center gap-3">
+            <div className="flex items-center gap-1.5 text-rose-400 font-black text-xs sm:text-sm uppercase tracking-wider">
+              <Skull className="w-4 h-4" />
+              <span>Ваш танк знищено</span>
             </div>
-          )}
 
-          {/* Reload Circular Progress Ring around Reticle */}
-          {player && player.reloadProgress < 1.0 && (
-            <div className="absolute -bottom-8 text-[10px] font-mono font-bold text-amber-300 bg-neutral-950/85 px-1.5 py-0.5 rounded border border-amber-500/40 whitespace-nowrap shadow">
-              ЗАРЯДКА: {Math.round(player.reloadProgress * 100)}%
-            </div>
-          )}
+            {engine.spectatedTank && !engine.spectatedTank.isPlayer && (
+              <>
+                <span className="text-neutral-700 hidden sm:inline">|</span>
+                <div className="flex items-center gap-2 text-xs">
+                  <button
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engine.cycleSpectator(-1);
+                    }}
+                    className="p-1 rounded bg-neutral-800 hover:bg-neutral-700 border border-neutral-600 text-white cursor-pointer"
+                    title="Попередній союзник [A / ЛКМ]"
+                  >
+                    <ChevronLeft className="w-4 h-4" />
+                  </button>
+                  <div className="text-center px-1">
+                    <div className="text-[10px] text-neutral-400 uppercase font-bold">Спостереження за союзником</div>
+                    <div className="font-bold text-emerald-300">
+                      {engine.spectatedTank.name} · <span className="text-amber-300">{engine.spectatedTank.tankDef.name}</span>{' '}
+                      <span className="font-mono text-white">({engine.spectatedTank.currentHP}/{engine.spectatedTank.maxHP} HP)</span>
+                    </div>
+                  </div>
+                  <button
+                    onClick={(e) => {
+                      e.currentTarget.blur();
+                      engine.cycleSpectator(1);
+                    }}
+                    className="p-1 rounded bg-neutral-800 hover:bg-neutral-700 border border-neutral-600 text-white cursor-pointer"
+                    title="Наступний союзник [D / Пробіл / ЛКМ]"
+                  >
+                    <ChevronRight className="w-4 h-4" />
+                  </button>
+                </div>
+              </>
+            )}
 
-          {/* Sniper Mode indicator */}
-          {engine.isSniperMode && (
-            <div className="absolute -top-8 text-[10px] font-bold tracking-wider text-emerald-400 bg-black/85 px-2 py-0.5 rounded border border-emerald-500/80 whitespace-nowrap shadow">
-              СНАЙПЕР [x{engine.sniperZoomLevel}]
-            </div>
-          )}
-
-          {/* Gun Depression / Elevation Limit Indicator (УВН) */}
-          {engine.isAimBlockedByUBN && (
-            <div className="absolute left-7 top-0 text-[9px] font-bold tracking-wider text-amber-300 bg-neutral-950/90 px-1.5 py-0.5 rounded border border-amber-500/70 whitespace-nowrap">
-              УВН
+            <button
+              onClick={(e) => {
+                e.currentTarget.blur();
+                onExitBattle();
+              }}
+              className="px-3 py-1 rounded-lg bg-rose-700 hover:bg-rose-600 text-white text-xs font-bold cursor-pointer"
+            >
+              Вийти в Ангар
+            </button>
+          </div>
+          {!isTouchDevice && (
+            <div className="text-[10px] text-neutral-300 bg-neutral-950/85 border border-neutral-800 px-2.5 py-0.5 rounded">
+              ЛКМ / ПКМ / A-D / Пробіл — перемикати союзників · Колесо миші — масштаб
             </div>
           )}
         </div>
-      </div>
+      ) : null}
 
       {/* Active Fire Emergency Banner */}
-      {player && player.isOnFire && (
+      {player && player.isAlive && player.isOnFire && (
         <div className="absolute top-20 left-1/2 -translate-x-1/2 bg-orange-950/95 border-2 border-orange-500 rounded-lg px-4 py-1.5 flex items-center gap-2 shadow-2xl pointer-events-none">
           <Flame className="w-4 h-4 text-orange-400 fill-orange-400" />
           <span className="text-xs sm:text-sm font-black text-orange-200 tracking-wide">
@@ -706,6 +778,7 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
 
                 const pos = toMinimap(tank.x, tank.z);
                 const isPlayerTank = tank.isPlayer;
+                const isSpectated = !player?.isAlive && engine.spectatingTargetId === tank.id;
 
                 return (
                   <div
@@ -716,12 +789,29 @@ export const BattleHUD: React.FC<BattleHUDProps> = ({
                     {isPlayerTank ? (
                       <div className="relative flex items-center justify-center">
                         <div className="w-2.5 h-2.5 sm:w-3.5 sm:h-3.5 rounded-full bg-white border-2 border-emerald-500 shadow-[0_0_6px_#fff]" />
-                        {/* Heading needle accurately oriented to Three.js world forward */}
                         <div
                           className="absolute w-0.5 h-2.5 sm:h-3.5 bg-amber-300 origin-bottom -top-2 sm:-top-2.5"
                           style={{ transform: `rotate(${Math.PI - tank.rotationY}rad)` }}
                         />
                       </div>
+                    ) : isSpectated ? (
+                      <div className="w-3 h-3 rounded-full bg-sky-300 border-2 border-white shadow-[0_0_6px_#38bdf8]" />
+                    ) : tank.tankDef.tankClass === 'spg' ? (
+                      <div
+                        className={`w-2 h-2 sm:w-2.5 sm:h-2.5 border ${
+                          tank.team === 'green'
+                            ? 'bg-amber-400 border-emerald-700'
+                            : 'bg-orange-500 border-rose-900'
+                        }`}
+                      />
+                    ) : tank.tankDef.tankClass === 'wheeled' || tank.tankDef.tankClass === 'light' ? (
+                      <div
+                        className={`w-2 h-2 rounded-full border ${
+                          tank.team === 'green'
+                            ? 'bg-sky-400 border-emerald-700'
+                            : 'bg-rose-400 border-rose-900'
+                        }`}
+                      />
                     ) : tank.team === 'green' ? (
                       <div className="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-sm bg-emerald-400 border border-emerald-600 shadow-[0_0_3px_#10b981]" />
                     ) : (

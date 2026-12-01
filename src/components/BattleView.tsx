@@ -187,6 +187,15 @@ export const BattleView: React.FC<BattleViewProps> = ({
       }
       battleEngine.keys[e.code] = true;
 
+      if (battleEngine.player && !battleEngine.player.isAlive) {
+        if (e.code === 'ArrowLeft' || e.code === 'KeyA') {
+          battleEngine.cycleSpectator(-1);
+        } else if (e.code === 'ArrowRight' || e.code === 'KeyD' || e.code === 'Space') {
+          battleEngine.cycleSpectator(1);
+        }
+        return;
+      }
+
       if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
         battleEngine.isSniperMode = !battleEngine.isSniperMode;
         if (!battleEngine.isSniperMode) {
@@ -204,6 +213,8 @@ export const BattleView: React.FC<BattleViewProps> = ({
         battleEngine.player.isFlipped = false;
         battleEngine.player.pitch = 0;
         battleEngine.player.roll = 0;
+        battleEngine.player.pitchVel = 0;
+        battleEngine.player.rollVel = 0;
         battleEngine.player.flipTimer = 0;
       }
 
@@ -301,6 +312,16 @@ export const BattleView: React.FC<BattleViewProps> = ({
         if (!isControlsDismissedRef.current) return;
       }
 
+      if (battleEngine.player && !battleEngine.player.isAlive) {
+        if (e.button === 0) {
+          battleEngine.cycleSpectator(1);
+        } else if (e.button === 2) {
+          e.preventDefault();
+          battleEngine.cycleSpectator(-1);
+        }
+        return;
+      }
+
       if (e.button === 0) {
         battleEngine.isFiringRequested = true;
       } else if (e.button === 2) {
@@ -313,6 +334,14 @@ export const BattleView: React.FC<BattleViewProps> = ({
     };
 
     const handleWheel = (e: WheelEvent) => {
+      if (battleEngine.player && !battleEngine.player.isAlive) {
+        battleEngine.cameraDistance = THREE.MathUtils.clamp(
+          battleEngine.cameraDistance + e.deltaY * 0.015,
+          8,
+          26
+        );
+        return;
+      }
       if (battleEngine.isSniperMode) {
         if (e.deltaY < 0) {
           battleEngine.sniperZoomLevel = Math.min(8, battleEngine.sniperZoomLevel * 2);

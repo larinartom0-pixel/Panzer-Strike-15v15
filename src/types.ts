@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-export type TankClass = 'medium' | 'heavy' | 'destroyer' | 'light';
+export type TankClass = 'medium' | 'heavy' | 'destroyer' | 'light' | 'wheeled' | 'spg';
 
 export type ShellType = 'AP' | 'APCR' | 'HE';
 
@@ -173,6 +173,18 @@ export interface PlayerStats {
   masteryBadges: Record<string, number>; // tankId -> level (1-4)
 }
 
+export type ArmorZoneId =
+  | 'tracks'
+  | 'lower_glacis'
+  | 'upper_glacis'
+  | 'hull_side'
+  | 'hull_rear'
+  | 'mantlet'
+  | 'turret_front'
+  | 'turret_side'
+  | 'turret_rear'
+  | 'cupola';
+
 export interface BattleParticipant {
   id: string;
   name: string;
@@ -193,6 +205,10 @@ export interface BattleParticipant {
   gunElevation: number; // mantlet pitch in radians
   speed: number; // forward signed speed (m/s)
   currentTurnSpeed: number; // angular velocity rad/s
+  leftTrackSpeed: number; // m/s of left track
+  rightTrackSpeed: number; // m/s of right track
+  leftTrackDist: number; // accumulated meters traveled by left track
+  rightTrackDist: number; // accumulated meters traveled by right track
   pitch: number; // dynamic suspension pitch
   roll: number; // dynamic suspension roll
   pitchVel: number;
@@ -240,11 +256,14 @@ export interface BattleParticipant {
   damageBlocked: number;
   
   // AI Behavior state (for bots)
-  aiRole?: 'brawler' | 'flanker' | 'sniper' | 'scout';
+  aiRole?: 'brawler' | 'flanker' | 'sniper' | 'scout' | 'spg';
+  aiLane?: 'left' | 'center' | 'right';
   aiTargetId?: string | null;
   aiWaypointIndex?: number;
   aiActionTimer?: number;
   aiRetreating?: boolean;
+  aiAnchorX?: number;
+  aiAnchorZ?: number;
 }
 
 export interface Projectile {

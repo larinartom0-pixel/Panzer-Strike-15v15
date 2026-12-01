@@ -7,7 +7,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { TankDefinition, TankEquipment, MapData } from '../types.ts';
-import { buildTank3D, TankMeshBundle } from '../game/proceduralModels.ts';
+import { buildTank3D, disposeTank3D, TankMeshBundle } from '../game/proceduralModels.ts';
 import { AVAILABLE_EQUIPMENT, BATTLE_MAPS } from '../game/tanksData.ts';
 import {
   Shield,
@@ -50,9 +50,11 @@ interface HangarViewProps {
 
 const CLASS_LABEL_UK: Record<TankDefinition['tankClass'], string> = {
   light: 'ЛТ',
+  wheeled: 'КТ',
   medium: 'СТ',
   heavy: 'ВТ',
   destroyer: 'ПТ',
+  spg: 'САУ',
 };
 
 export const HangarView: React.FC<HangarViewProps> = ({
@@ -221,23 +223,32 @@ export const HangarView: React.FC<HangarViewProps> = ({
     pedestal.receiveShadow = true;
     scene.add(pedestal);
 
+    let lastTime = performance.now();
+    let smoothYaw = orbitYawRef.current;
+    let smoothPitch = orbitPitchRef.current;
+    let smoothDist = orbitDistRef.current;
+
     const animate = () => {
       animFrameRef.current = requestAnimationFrame(animate);
 
+      const now = performance.now();
+      const dt = Math.min((now - lastTime) * 0.001, 0.05);
+      lastTime = now;
+
       if (autoSpinRef.current && !isDraggingRef.current) {
-        orbitYawRef.current += 0.0025;
+        orbitYawRef.current += 0.16 * dt;
       }
 
-      const yaw = orbitYawRef.current;
-      const pitch = orbitPitchRef.current;
-      const dist = orbitDistRef.current;
+      smoothYaw = THREE.MathUtils.damp(smoothYaw, orbitYawRef.current, 12, dt);
+      smoothPitch = THREE.MathUtils.damp(smoothPitch, orbitPitchRef.current, 12, dt);
+      smoothDist = THREE.MathUtils.damp(smoothDist, orbitDistRef.current, 12, dt);
 
       camera.position.set(
-        Math.sin(yaw) * Math.cos(pitch) * dist,
-        Math.sin(pitch) * dist + 1.3,
-        Math.cos(yaw) * Math.cos(pitch) * dist
+        Math.sin(smoothYaw) * Math.cos(smoothPitch) * smoothDist,
+        Math.sin(smoothPitch) * smoothDist + 1.15,
+        Math.cos(smoothYaw) * Math.cos(smoothPitch) * smoothDist
       );
-      camera.lookAt(0, 1.35, 0);
+      camera.lookAt(0, 1.25, 0);
 
       renderer.render(scene, camera);
     };
@@ -256,6 +267,16 @@ export const HangarView: React.FC<HangarViewProps> = ({
     return () => {
       window.removeEventListener('resize', handleResize);
       cancelAnimationFrame(animFrameRef.current);
+      if (tankMeshRef.current) {
+        scene.remove(tankMeshRef.current.rootGroup);
+        disposeTank3D(tankMeshRef.current);
+        tankMeshRef.current = null;
+      }
+      floorGeo.dispose();
+      floorTex.dispose();
+      floorMat.dispose();
+      pedestalGeo.dispose();
+      pedestalMat.dispose();
       if (renderer.domElement && container.contains(renderer.domElement)) {
         container.removeChild(renderer.domElement);
       }
@@ -270,6 +291,8 @@ export const HangarView: React.FC<HangarViewProps> = ({
 
     if (tankMeshRef.current) {
       scene.remove(tankMeshRef.current.rootGroup);
+      disposeTank3D(tankMeshRef.current);
+      tankMeshRef.current = null;
     }
 
     const bundle = buildTank3D(selectedTank, 'green', true);
@@ -690,6 +713,10 @@ export const HangarView: React.FC<HangarViewProps> = ({
                         ? 'Важкий Танк'
                         : selectedTank.tankClass === 'destroyer'
                         ? 'ПТ-САУ'
+                        : selectedTank.tankClass === 'wheeled'
+                        ? 'Колісний Танк'
+                        : selectedTank.tankClass === 'spg'
+                        ? 'Артилерія (САУ)'
                         : 'Легкий Танк'}
                     </span>
                   </div>
@@ -1198,7 +1225,7 @@ export const HangarView: React.FC<HangarViewProps> = ({
               </div>
 
               <div className="flex flex-col lg:flex-row items-stretch lg:items-center gap-3 overflow-x-auto pb-2">
-                {(['kv1_heavy', 't34_85', 'su100_destroyer', 'is3_heavy'] as const).map(
+                {(['kv1_heavy', 't34_85', 'su100_destroyer', 'grille_15', 'is3_heavy'] as const).map(
                   (tankId, idx) => {
                     const tank = tanks.find((t) => t.id === tankId);
                     if (!tank) return null;
@@ -1263,6 +1290,74 @@ export const HangarView: React.FC<HangarViewProps> = ({
                     );
                   }
                 )}
+              </div>
+            </div>
+
+            {/* Branch 3: Колісна Розвідка та Артилерія (САУ) */}
+            <div className="bg-neutral-900/90 border border-neutral-800 rounded-2xl p-4 sm:p-6 flex flex-col gap-4">
+              <div className="flex items-center justify-between border-b border-neutral-800 pb-2">
+                <span className="text-sm font-black uppercase tracking-wider text-sky-400">
+                  Спецтехніка: Колісні Розвідники та Артилерія (САУ)
+                </span>
+                <span className="text-xs text-neutral-400 font-mono">Рівні VI → X</span>
+              </div>
+
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* Wheeled Branch */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-neutral-950/50 p-3 rounded-xl border border-neutral-800/80">
+                  {(['amd_178b', 'ebr_105'] as const).map((tankId, idx) => {
+                    const tank = tanks.find((t) => t.id === tankId);
+                    if (!tank) return null;
+                    return (
+                      <React.Fragment key={tank.id}>
+                        {idx > 0 && (
+                          <ArrowRight className="hidden sm:block w-5 h-5 text-sky-500/70 flex-shrink-0" />
+                        )}
+                        <TechTreeCard
+                          tank={tank}
+                          allTanks={tanks}
+                          isSelected={selectedTank.id === tank.id}
+                          playerXP={playerXP}
+                          playerCredits={playerCredits}
+                          onInspect={() => {
+                            onSelectTank(tank);
+                            setHangarMode('garage');
+                          }}
+                          onResearch={() => handleResearchTank(tank)}
+                          onBuy={() => handleBuyTank(tank)}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
+
+                {/* SPG Branch */}
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-3 bg-neutral-950/50 p-3 rounded-xl border border-neutral-800/80">
+                  {(['gw_panther', 'm40_m43'] as const).map((tankId, idx) => {
+                    const tank = tanks.find((t) => t.id === tankId);
+                    if (!tank) return null;
+                    return (
+                      <React.Fragment key={tank.id}>
+                        {idx > 0 && (
+                          <ArrowRight className="hidden sm:block w-5 h-5 text-orange-500/70 flex-shrink-0" />
+                        )}
+                        <TechTreeCard
+                          tank={tank}
+                          allTanks={tanks}
+                          isSelected={selectedTank.id === tank.id}
+                          playerXP={playerXP}
+                          playerCredits={playerCredits}
+                          onInspect={() => {
+                            onSelectTank(tank);
+                            setHangarMode('garage');
+                          }}
+                          onResearch={() => handleResearchTank(tank)}
+                          onBuy={() => handleBuyTank(tank)}
+                        />
+                      </React.Fragment>
+                    );
+                  })}
+                </div>
               </div>
             </div>
           </div>

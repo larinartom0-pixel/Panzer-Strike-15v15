@@ -54,7 +54,7 @@ export const PostBattleModal: React.FC<PostBattleModalProps> = ({
         >
           <div className="flex items-center gap-3">
             {isVictory ? (
-              <Trophy className="w-10 h-10 text-amber-400 animate-bounce" />
+              <Trophy className="w-10 h-10 text-amber-400" />
             ) : (
               <Skull className="w-10 h-10 text-rose-500" />
             )}

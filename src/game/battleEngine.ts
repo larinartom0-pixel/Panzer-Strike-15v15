@@ -11,13 +11,26 @@ import {
   HitEffect,
   MapData,
   Projectile,
-  ShellType,
   TankDefinition,
 } from '../types.ts';
 import { soundEngine } from './audio.ts';
-import { buildTank3D, TankMeshBundle } from './proceduralModels.ts';
+import {
+  buildTank3D,
+  disposeTank3D,
+  markTankDestroyedVisual,
+  TankMeshBundle,
+} from './proceduralModels.ts';
 import { INITIAL_TANKS, BOT_NAMES } from './tanksData.ts';
 import { BattleTerrain } from './terrain.ts';
+import { EffectsManager } from './effectsManager.ts';
+import { BallisticsSystem } from './ballistics.ts';
+import {
+  PhysicsCallbacks,
+  stepTankDrivePhysics,
+  updateTankCollisions,
+  updateTankSuspensionAndSlope,
+} from './tankPhysics.ts';
+import { updateBotAI } from './aiController.ts';
 
 export class BattleEngine {
   public scene: THREE.Scene;
@@ -26,34 +39,18 @@ export class BattleEngine {
   public terrain: BattleTerrain;
   public mapData: MapData;
 
+  private effects: EffectsManager;
+  private ballistics: BallisticsSystem;
+  private physicsCallbacks: PhysicsCallbacks;
+
   // 15 vs 15 Participants
   public participants: BattleParticipant[] = [];
   public tankMeshes: Map<string, TankMeshBundle> = new Map();
   public player!: BattleParticipant;
 
-  // Projectiles & FX
-  public projectiles: Projectile[] = [];
-  public hitEffects: HitEffect[] = [];
-  public battleRibbons: BattleRibbon[] = [];
-  private projectileGroup: THREE.Group = new THREE.Group();
-  private effectsGroup: THREE.Group = new THREE.Group();
-  private projectileMeshes: Map<string, THREE.Group> = new Map();
-  private activeParticles: {
-    mesh: THREE.Mesh;
-    vx: number;
-    vy: number;
-    vz: number;
-    life: number;
-    maxLife: number;
-    gravity: number;
-    scaleStart: number;
-    scaleEnd: number;
-  }[] = [];
-  private tankDecals: Map<string, THREE.Mesh[]> = new Map();
-
   // Base Capture State
-  public greenCaptureProgress: number = 0; // Green capturing Red's base (0 to 100)
-  public redCaptureProgress: number = 0; // Red capturing Green's base (0 to 100)
+  public greenCaptureProgress: number = 0;
+  public redCaptureProgress: number = 0;
   public greenCapturingCount: number = 0;
   public redCapturingCount: number = 0;
 
@@ -63,38 +60,45 @@ export class BattleEngine {
   public battleSummary: BattleSummary | null = null;
   public onBattleEndCallback?: (summary: BattleSummary) => void;
 
-  // Camera & Aiming
+  // Camera, Spectator & Aiming
   public isSniperMode: boolean = false;
-  public sniperZoomLevel: number = 1; // 1x, 2x, 4x, 8x
+  public sniperZoomLevel: number = 1;
   public cameraDistance: number = 15;
   public cameraYaw: number = 0;
-  public cameraPitch: number = 0.28; // Higher default WoT arcade elevation
+  public cameraPitch: number = 0.28;
+  public spgAimX: number = 0;
+  public spgAimZ: number = 0;
+  private wasSpgMode: boolean = false;
   public aimTargetPoint: THREE.Vector3 = new THREE.Vector3();
   public isAimBlockedByUBN: boolean = false;
   public penetrationIndicator: 'green' | 'orange' | 'red' | 'none' = 'none';
   public targetTankName: string = '';
-  public currentDispersion: number = 0.35; // contracts to tank's base dispersion
+  public currentDispersion: number = 0.35;
+  public spectatingTargetId: string | null = null;
+  private deathSpectateTimer: number = 0;
+  private wasPlayerAlive: boolean = true;
 
   // Input state
   public keys: Record<string, boolean> = {};
   public mouseLookDelta: { x: number; y: number } = { x: 0, y: 0 };
   public isFiringRequested: boolean = false;
-  public virtualThrottle: number = 0; // -1 to 1 for mobile touch joystick
-  public virtualSteer: number = 0; // -1 to 1 for mobile touch joystick
+  public virtualThrottle: number = 0;
+  public virtualSteer: number = 0;
 
   // Statistics tracked for player
   public playerShotsFired: number = 0;
   public playerShotsHit: number = 0;
   public playerPenetrations: number = 0;
 
-  // Pre-allocated scratch math helpers to avoid garbage collection
-  private _scratchVec1: THREE.Vector3 = new THREE.Vector3();
-  private _scratchVec2: THREE.Vector3 = new THREE.Vector3();
-  private _scratchVec3: THREE.Vector3 = new THREE.Vector3();
-  private _scratchVec4: THREE.Vector3 = new THREE.Vector3();
-  private _scratchVec5: THREE.Vector3 = new THREE.Vector3();
-  private _scratchVec6: THREE.Vector3 = new THREE.Vector3();
-  private _scratchRaycaster: THREE.Raycaster = new THREE.Raycaster();
+  // Pre-allocated scratch helpers
+  private readonly _raycaster = new THREE.Raycaster();
+  private readonly _ndcCenter = new THREE.Vector2(0, 0);
+  private readonly _v1 = new THREE.Vector3();
+  private readonly _v2 = new THREE.Vector3();
+  private readonly _v3 = new THREE.Vector3();
+  private readonly _v4 = new THREE.Vector3();
+  private readonly _nMat = new THREE.Matrix3();
+  private lastBaseAlarmTime = 0;
 
   constructor(
     scene: THREE.Scene,
@@ -108,21 +112,63 @@ export class BattleEngine {
     this.renderer = renderer;
     this.mapData = mapData;
     this.terrain = new BattleTerrain(mapData);
+    this.effects = new EffectsManager(scene);
+    this.ballistics = new BallisticsSystem(scene);
 
-    this.scene.add(this.projectileGroup);
-    this.scene.add(this.effectsGroup);
+    this.physicsCallbacks = {
+      onBurst: (x, y, z, kind, count) => this.effects.spawn3DBurst(x, y, z, kind, count),
+      onHitEffect: (x, y, z, type, color, dmg, text) =>
+        this.effects.spawnHitEffect(x, y, z, type, color, dmg, text),
+      onRibbon: (type, title, value) => this.effects.addBattleRibbon(type, title, value),
+    };
 
     this.initBattlefield(playerTankDef);
   }
 
-  private initBattlefield(playerTankDef: TankDefinition) {
-    // 1. Build Terrain & Props
-    this.terrain.build(this.scene, this.renderer);
+  public get projectiles(): Projectile[] {
+    return this.ballistics.projectiles;
+  }
 
-    // 2. Spawn 15 Green & 15 Red Tanks
+  public get hitEffects(): HitEffect[] {
+    return this.effects.hitEffects;
+  }
+
+  public get battleRibbons(): BattleRibbon[] {
+    return this.effects.battleRibbons;
+  }
+
+  public addBattleRibbon(type: BattleRibbon['type'], title: string, value?: number) {
+    this.effects.addBattleRibbon(type, title, value);
+  }
+
+  public get spectatedTank(): BattleParticipant | null {
+    if (this.player?.isAlive) return this.player;
+    if (this.spectatingTargetId) {
+      const target = this.participants.find((p) => p.id === this.spectatingTargetId);
+      if (target) return target;
+    }
+    return this.player || null;
+  }
+
+  public cycleSpectator(dir: 1 | -1 = 1) {
+    const aliveAllies = this.participants.filter((p) => p.team === 'green' && p.isAlive);
+    if (aliveAllies.length === 0) {
+      this.spectatingTargetId = null;
+      return;
+    }
+    const curIdx = aliveAllies.findIndex((p) => p.id === this.spectatingTargetId);
+    const nextIdx =
+      curIdx === -1
+        ? 0
+        : (curIdx + dir + aliveAllies.length) % aliveAllies.length;
+    this.spectatingTargetId = aliveAllies[nextIdx].id;
+    this.deathSpectateTimer = 0;
+  }
+
+  private initBattlefield(playerTankDef: TankDefinition) {
+    this.terrain.build(this.scene, this.renderer);
     this.spawnParticipants(playerTankDef);
 
-    // 3. Setup Camera orientation behind player
     if (this.player) {
       this.cameraYaw = this.player.rotationY + Math.PI;
     }
@@ -150,47 +196,51 @@ export class BattleEngine {
     };
   }
 
-  private spawnParticipants(playerTankDef: TankDefinition) {
-    const greenBase = this.mapData.greenBase;
-    const redBase = this.mapData.redBase;
+  private createParticipant(
+    id: string,
+    name: string,
+    team: 'green' | 'red',
+    isPlayer: boolean,
+    tankDef: TankDefinition,
+    x: number,
+    z: number,
+    heading: number,
+    aiRole?: BattleParticipant['aiRole'],
+    aiLane?: BattleParticipant['aiLane']
+  ): BattleParticipant {
+    const installedTurret =
+      tankDef.turrets.find((t) => t.id === tankDef.installedTurretId) || tankDef.turrets[0];
 
-    // Available bot tank blueprints
-    const botTankPool = INITIAL_TANKS;
-
-    // 1. Spawn Player (Green Leader)
-    const playerInstalledTurret =
-      playerTankDef.turrets.find((t) => t.id === playerTankDef.installedTurretId) || playerTankDef.turrets[0];
-
-    const playerX = greenBase.x + (Math.random() - 0.5) * 18;
-    const playerZ = greenBase.z + (Math.random() - 0.5) * 18;
-    const playerHeading = Math.atan2(redBase.x - greenBase.x, redBase.z - greenBase.z);
-
-    this.player = {
-      id: 'player_green_1',
-      name: 'Командир (Ви)',
-      team: 'green',
-      isPlayer: true,
-      tankDef: playerTankDef,
-      x: playerX,
-      y: this.terrain.getHeight(playerX, playerZ),
-      z: playerZ,
+    return {
+      id,
+      name,
+      team,
+      isPlayer,
+      tankDef,
+      x,
+      y: this.terrain.getHeight(x, z),
+      z,
       vx: 0,
       vz: 0,
       verticalVel: 0,
       isAirborne: false,
-      rotationY: playerHeading,
+      rotationY: heading,
       turretRotationY: 0,
       gunElevation: 0,
       speed: 0,
       currentTurnSpeed: 0,
-      maxHP: playerInstalledTurret.hpBonus,
-      currentHP: playerInstalledTurret.hpBonus,
+      leftTrackSpeed: 0,
+      rightTrackSpeed: 0,
+      leftTrackDist: 0,
+      rightTrackDist: 0,
+      maxHP: installedTurret.hpBonus,
+      currentHP: installedTurret.hpBonus,
       isAlive: true,
-      isSpotted: true,
-      spotTimer: 999999,
-      reloadProgress: 1.0,
-      activeShell: 'AP',
-      shellsRemaining: { ...playerTankDef.shellLoadout },
+      isSpotted: team === 'green',
+      spotTimer: team === 'green' ? 999999 : 0,
+      reloadProgress: isPlayer ? 1.0 : 0.8 + Math.random() * 0.2,
+      activeShell: tankDef.tankClass === 'spg' ? 'HE' : 'AP',
+      shellsRemaining: isPlayer ? { ...tankDef.shellLoadout } : { AP: 40, APCR: 15, HE: 30 },
       tracksDamaged: false,
       tracksRepairTimer: 0,
       engineDamaged: false,
@@ -211,141 +261,130 @@ export class BattleEngine {
       rollVel: 0,
       isFlipped: false,
       flipTimer: 0,
+      aiRole,
+      aiLane,
+      aiActionTimer: Math.random() * 2,
     };
+  }
+
+  private roleForTankClass(tankClass: TankDefinition['tankClass']): BattleParticipant['aiRole'] {
+    switch (tankClass) {
+      case 'spg':
+        return 'spg';
+      case 'wheeled':
+      case 'light':
+        return 'scout';
+      case 'destroyer':
+        return 'sniper';
+      case 'heavy':
+        return 'brawler';
+      default:
+        return 'flanker';
+    }
+  }
+
+  private spawnParticipants(playerTankDef: TankDefinition) {
+    const greenBase = this.mapData.greenBase;
+    const redBase = this.mapData.redBase;
+    const lanes: Array<'left' | 'center' | 'right'> = ['left', 'center', 'right'];
+
+    // Structured realistic WoT 15-vehicle team composition (Heavies, Mediums, TDs, Wheeled/Light Scouts, 2 SPGs)
+    const rosterIds = [
+      'is3_heavy',
+      'tiger_2',
+      'e75_heavy',
+      'kv1_heavy',
+      't34_85',
+      'sherman_fury',
+      't34_85',
+      'su100_destroyer',
+      'grille_15',
+      'su100_destroyer',
+      'amd_178b',
+      'ebr_105',
+      'amx13_75',
+      'gw_panther',
+      'm40_m43',
+    ];
+    const tankById = new Map(INITIAL_TANKS.map((t) => [t.id, t]));
+
+    // 1. Spawn Player
+    const playerX = greenBase.x + (Math.random() - 0.5) * 16;
+    const playerZ = greenBase.z + (Math.random() - 0.5) * 16;
+    const playerHeading = Math.atan2(redBase.x - greenBase.x, redBase.z - greenBase.z);
+
+    this.player = this.createParticipant(
+      'player_green_1',
+      'Командир (Ви)',
+      'green',
+      true,
+      playerTankDef,
+      playerX,
+      playerZ,
+      playerHeading
+    );
     this.participants.push(this.player);
 
     const playerMeshBundle = buildTank3D(playerTankDef, 'green', true);
     this.tankMeshes.set(this.player.id, playerMeshBundle);
     this.scene.add(playerMeshBundle.rootGroup);
 
-    // 2. Spawn 14 Allied Green Bots
+    // 2. Spawn 14 Allied Green Bots (role accurately matches tankClass!)
     for (let i = 0; i < 14; i++) {
-      const botDef = botTankPool[i % botTankPool.length];
-      const botTurret = botDef.turrets.find((t) => t.id === botDef.installedTurretId) || botDef.turrets[0];
-      const offsetX = ((i % 5) - 2) * 16 + (Math.random() - 0.5) * 6;
-      const offsetZ = Math.floor(i / 5) * 18 + (Math.random() - 0.5) * 6;
+      const botDef = tankById.get(rosterIds[i % rosterIds.length]) || INITIAL_TANKS[i % INITIAL_TANKS.length];
+      const offsetX = ((i % 5) - 2) * 18 + (Math.random() - 0.5) * 4;
+      const offsetZ = (Math.floor(i / 5) + 1) * 18 + (Math.random() - 0.5) * 4;
       const bx = greenBase.x + offsetX;
       const bz = greenBase.z + offsetZ;
+      const role = this.roleForTankClass(botDef.tankClass);
+      const lane = lanes[i % 3];
 
-      const botParticipant: BattleParticipant = {
-        id: `bot_green_${i + 2}`,
-        name: BOT_NAMES.green[i % BOT_NAMES.green.length],
-        team: 'green',
-        isPlayer: false,
-        tankDef: botDef,
-        x: bx,
-        y: this.terrain.getHeight(bx, bz),
-        z: bz,
-        vx: 0,
-        vz: 0,
-        verticalVel: 0,
-        isAirborne: false,
-        rotationY: playerHeading,
-        turretRotationY: 0,
-        gunElevation: 0,
-        speed: 0,
-        currentTurnSpeed: 0,
-        maxHP: botTurret.hpBonus,
-        currentHP: botTurret.hpBonus,
-        isAlive: true,
-        isSpotted: true, // allies always visible to player
-        spotTimer: 999999,
-        reloadProgress: 0.8 + Math.random() * 0.2,
-        activeShell: 'AP',
-        shellsRemaining: { AP: 40, APCR: 15, HE: 10 },
-        tracksDamaged: false,
-        tracksRepairTimer: 0,
-        engineDamaged: false,
-        gunDamaged: false,
-        modules: this.createFreshModules(),
-        crew: this.createFreshCrew(),
-        isOnFire: false,
-        fireTimer: 0,
-        consumableCooldowns: { repairKit: 0, medKit: 0, fireExtinguisher: 0 },
-        damageDealt: 0,
-        kills: 0,
-        spottedCount: 0,
-        baseCapturePoints: 0,
-        damageBlocked: 0,
-        pitch: 0,
-        roll: 0,
-        pitchVel: 0,
-        rollVel: 0,
-        isFlipped: false,
-        flipTimer: 0,
-        aiRole: i % 4 === 0 ? 'brawler' : i % 4 === 1 ? 'flanker' : i % 4 === 2 ? 'sniper' : 'scout',
-        aiActionTimer: Math.random() * 2,
-      };
+      const bot = this.createParticipant(
+        `bot_green_${i + 2}`,
+        BOT_NAMES.green[i % BOT_NAMES.green.length],
+        'green',
+        false,
+        botDef,
+        bx,
+        bz,
+        playerHeading,
+        role,
+        lane
+      );
+      this.participants.push(bot);
 
-      this.participants.push(botParticipant);
       const meshBundle = buildTank3D(botDef, 'green', false);
-      this.tankMeshes.set(botParticipant.id, meshBundle);
+      this.tankMeshes.set(bot.id, meshBundle);
       this.scene.add(meshBundle.rootGroup);
     }
 
     // 3. Spawn 15 Enemy Red Bots
     const redHeading = Math.atan2(greenBase.x - redBase.x, greenBase.z - redBase.z);
     for (let i = 0; i < 15; i++) {
-      const botDef = botTankPool[i % botTankPool.length];
-      const botTurret = botDef.turrets.find((t) => t.id === botDef.installedTurretId) || botDef.turrets[0];
-      const offsetX = ((i % 5) - 2) * 16 + (Math.random() - 0.5) * 6;
-      const offsetZ = Math.floor(i / 5) * 18 + (Math.random() - 0.5) * 6;
+      const botDef = tankById.get(rosterIds[i % rosterIds.length]) || INITIAL_TANKS[i % INITIAL_TANKS.length];
+      const offsetX = ((i % 5) - 2) * 18 + (Math.random() - 0.5) * 4;
+      const offsetZ = Math.floor(i / 5) * 18 + (Math.random() - 0.5) * 4;
       const rx = redBase.x + offsetX;
       const rz = redBase.z + offsetZ;
+      const role = this.roleForTankClass(botDef.tankClass);
+      const lane = lanes[i % 3];
 
-      const botParticipant: BattleParticipant = {
-        id: `bot_red_${i + 1}`,
-        name: BOT_NAMES.red[i % BOT_NAMES.red.length],
-        team: 'red',
-        isPlayer: false,
-        tankDef: botDef,
-        x: rx,
-        y: this.terrain.getHeight(rx, rz),
-        z: rz,
-        vx: 0,
-        vz: 0,
-        verticalVel: 0,
-        isAirborne: false,
-        rotationY: redHeading,
-        turretRotationY: 0,
-        gunElevation: 0,
-        speed: 0,
-        currentTurnSpeed: 0,
-        maxHP: botTurret.hpBonus,
-        currentHP: botTurret.hpBonus,
-        isAlive: true,
-        isSpotted: false, // hidden until spotted!
-        spotTimer: 0,
-        reloadProgress: 0.8 + Math.random() * 0.2,
-        activeShell: 'AP',
-        shellsRemaining: { AP: 40, APCR: 15, HE: 10 },
-        tracksDamaged: false,
-        tracksRepairTimer: 0,
-        engineDamaged: false,
-        gunDamaged: false,
-        modules: this.createFreshModules(),
-        crew: this.createFreshCrew(),
-        isOnFire: false,
-        fireTimer: 0,
-        consumableCooldowns: { repairKit: 0, medKit: 0, fireExtinguisher: 0 },
-        damageDealt: 0,
-        kills: 0,
-        spottedCount: 0,
-        baseCapturePoints: 0,
-        damageBlocked: 0,
-        pitch: 0,
-        roll: 0,
-        pitchVel: 0,
-        rollVel: 0,
-        isFlipped: false,
-        flipTimer: 0,
-        aiRole: i % 4 === 0 ? 'brawler' : i % 4 === 1 ? 'flanker' : i % 4 === 2 ? 'sniper' : 'scout',
-        aiActionTimer: Math.random() * 2,
-      };
+      const bot = this.createParticipant(
+        `bot_red_${i + 1}`,
+        BOT_NAMES.red[i % BOT_NAMES.red.length],
+        'red',
+        false,
+        botDef,
+        rx,
+        rz,
+        redHeading,
+        role,
+        lane
+      );
+      this.participants.push(bot);
 
-      this.participants.push(botParticipant);
       const meshBundle = buildTank3D(botDef, 'red', false);
-      this.tankMeshes.set(botParticipant.id, meshBundle);
+      this.tankMeshes.set(bot.id, meshBundle);
       this.scene.add(meshBundle.rootGroup);
     }
   }
@@ -370,7 +409,7 @@ export class BattleEngine {
       p.modules = this.createFreshModules();
       p.consumableCooldowns.repairKit = 45;
       soundEngine.playReloadFinish();
-      this.addBattleRibbon('crit', 'Ремкомплект: модулі полагоджено');
+      this.effects.addBattleRibbon('crit', 'Ремкомплект: модулі полагоджено');
     } else if (type === 'medKit') {
       const hasInjured = Object.values(p.crew).some((c) => c === 'injured');
       if (!hasInjured) return;
@@ -378,21 +417,20 @@ export class BattleEngine {
       p.crew = this.createFreshCrew();
       p.consumableCooldowns.medKit = 45;
       soundEngine.playReloadFinish();
-      this.addBattleRibbon('crit', 'Аптечка: екіпаж вилікувано');
+      this.effects.addBattleRibbon('crit', 'Аптечка: екіпаж вилікувано');
     } else if (type === 'fireExtinguisher') {
       if (!p.isOnFire) return;
       p.isOnFire = false;
       p.fireTimer = 0;
       p.consumableCooldowns.fireExtinguisher = 45;
       soundEngine.playReloadFinish();
-      this.addBattleRibbon('fire', 'Пожежу ліквідовано!');
+      this.effects.addBattleRibbon('fire', 'Пожежу ліквідовано!');
     }
   }
 
-  update(dt: number) {
+  public update(dt: number) {
     if (this.isBattleOver) return;
 
-    // Clamp delta time to avoid physics explodes on tab switch
     const clampedDt = Math.min(dt, 0.05);
 
     this.battleTimeRemaining -= clampedDt;
@@ -401,53 +439,96 @@ export class BattleEngine {
       return;
     }
 
-    // 1. Update Modules, Fire DoT & Consumable Cooldowns for all tanks
+    // 1. Modules, Fire DoT & Consumable Cooldowns
     this.updateModulesAndFire(clampedDt);
 
-    // 2. Process Player Input & Real Drivetrain Physics
+    // 2. Player Drive Physics, Reload & Dispersion
     this.updatePlayerMovement(clampedDt);
 
-    // 3. Process AI Bot Decisions & Drivetrain Physics
-    this.updateAI(clampedDt);
+    // 3. AI Bots Decisions & Drive Physics
+    updateBotAI(
+      clampedDt,
+      this.participants,
+      this.tankMeshes,
+      this.terrain,
+      this.mapData,
+      this.effects,
+      this.ballistics,
+      this.physicsCallbacks
+    );
 
-    // 4. Update 3D Rigid-Body Suspension, Airborne Gravity & Rollover Physics
+    // 4. 4-Corner Suspension, Slope Pitch/Roll & Rollover Physics
     for (const tank of this.participants) {
-      this.updateTankSuspensionAndSlope(tank, clampedDt);
+      updateTankSuspensionAndSlope(
+        tank,
+        this.terrain,
+        this.keys,
+        this.physicsCallbacks,
+        clampedDt
+      );
     }
 
-    // 5. Tank-to-Tank Collisions, Impulse Rebound & Ramming Physics
-    this.updateTankCollisions(clampedDt);
+    // 5. 2-Pass Tank-to-Tank Collisions & Ramming Physics
+    updateTankCollisions(this.participants, this.physicsCallbacks);
 
-    // 6. Update Projectiles, Glowing 3D Tracers & Armor Impact Hits
-    this.updateProjectiles(clampedDt);
+    // 6. Sync Hull/Wheel/Track/Turret 3D Meshes before Camera & Aiming
+    this.sync3DMeshes(clampedDt);
 
-    // 7. Update Spotting System (Line of sight & view range)
+    // 7. Update Camera, Slope-Compensated Turret/Gun Aim & Armor Pen Indicator (Zero 1-frame lag!)
+    this.updateCameraAndAim(clampedDt);
+
+    // 8. Process Player Firing (uses synced barrel & aimTargetPoint from this exact frame)
+    this.processPlayerFire();
+
+    // 9. Update Ballistics, Tracers & Armor Penetration
+    this.ballistics.update(
+      clampedDt,
+      this.participants,
+      this.tankMeshes,
+      this.terrain,
+      this.effects,
+      this.player.id,
+      (pen) => {
+        this.playerShotsHit++;
+        if (pen) this.playerPenetrations++;
+      }
+    );
+
+    // 10. Spotting System (View range + Bush concealment + Terrain LOS)
     this.updateSpotting(clampedDt);
 
-    // 8. Update Base Capture System
+    // 11. Base Capture
     this.updateBaseCapture(clampedDt);
 
-    // 9. Update Visual 3D Meshes & Animations
-    this.update3DMeshes(clampedDt);
-
-    // 10. Update 3D Particle Bursts, FX and Ribbons
-    this.updateEffects(clampedDt);
-
-    // 11. Update Camera & Aiming (3rd person + Sniper + UBN)
-    this.updateCamera(clampedDt);
-
-    // 12. Update Terrain animated flags
+    // 12. Visual Particles, Floating Hits & Animated Terrain Flags/Trees
+    this.effects.update(clampedDt);
     this.terrain.update(clampedDt);
 
-    // 13. Check Win/Loss conditions
+    // 13. Check Win / Loss
     this.checkBattleStatus();
   }
 
   private updateModulesAndFire(dt: number) {
     for (const tank of this.participants) {
-      if (!tank.isAlive) continue;
+      if (!tank.isAlive) {
+        tank.vx = 0;
+        tank.vz = 0;
+        tank.speed = 0;
+        tank.currentTurnSpeed = 0;
+        tank.leftTrackSpeed = 0;
+        tank.rightTrackSpeed = 0;
+        tank.isOnFire = false;
+        if (tank.isPlayer && this.wasPlayerAlive) {
+          this.wasPlayerAlive = false;
+          this.isSniperMode = false;
+          this.sniperZoomLevel = 1;
+          this.deathSpectateTimer = 1.6;
+          soundEngine.updateEngineSound(0, false);
+          this.effects.addBattleRibbon('crit', 'ВАШ ТАНК ЗНИЩЕНО');
+        }
+        continue;
+      }
 
-      // Cooldown ticks
       if (tank.consumableCooldowns.repairKit > 0) {
         tank.consumableCooldowns.repairKit = Math.max(0, tank.consumableCooldowns.repairKit - dt);
       }
@@ -461,10 +542,8 @@ export class BattleEngine {
         );
       }
 
-      // Automatic repair timer if tracks broken
       if (tank.tracksDamaged) {
-        let repairRate = 1.0;
-        if (tank.tankDef.equippedGear.includes('repair_kit')) repairRate = 1.45;
+        const repairRate = tank.tankDef.equippedGear.includes('repair_kit') ? 1.45 : 1.0;
         tank.tracksRepairTimer -= dt * repairRate;
         if (tank.tracksRepairTimer <= 0) {
           tank.tracksDamaged = false;
@@ -472,15 +551,13 @@ export class BattleEngine {
         }
       }
 
-      // Active Fire DoT
       if (tank.isOnFire) {
         tank.fireTimer -= dt;
-        const fireDps = tank.maxHP * 0.045; // 4.5% HP per second
+        const fireDps = tank.maxHP * 0.045;
         tank.currentHP = Math.max(0, tank.currentHP - fireDps * dt);
 
-        // Emit occasional fire smoke particles
         if (Math.random() < dt * 12) {
-          this.spawn3DParticle(
+          this.effects.spawn3DParticle(
             tank.x + (Math.random() - 0.5) * 1.4,
             tank.y + 1.5,
             tank.z + (Math.random() - 0.5) * 1.4,
@@ -495,7 +572,6 @@ export class BattleEngine {
           );
         }
 
-        // Bots automatically use extinguisher after ~1.5s if off cooldown
         if (!tank.isPlayer && tank.fireTimer < 3.5 && tank.consumableCooldowns.fireExtinguisher <= 0) {
           tank.isOnFire = false;
           tank.fireTimer = 0;
@@ -508,371 +584,8 @@ export class BattleEngine {
 
         if (tank.currentHP <= 0 && tank.isAlive) {
           tank.isAlive = false;
-          this.spawn3DBurst(tank.x, tank.y + 1.2, tank.z, 'explosion', 18);
+          this.effects.spawn3DBurst(tank.x, tank.y + 1.2, tank.z, 'explosion', 18);
           soundEngine.playExplosion();
-        }
-      }
-    }
-  }
-
-  /**
-   * Real drivetrain, traction, momentum, lateral drift and sliding physics shared by Player & AI
-   */
-  private stepTankDrivePhysics(
-    tank: BattleParticipant,
-    forwardInput: number,
-    turnInput: number,
-    handbrake: boolean,
-    dt: number
-  ) {
-    const tankDef = tank.tankDef;
-    const engine =
-      tankDef.engines.find((e) => e.id === tankDef.installedEngineId) || tankDef.engines[0];
-    const suspension =
-      tankDef.suspensions.find((s) => s.id === tankDef.installedSuspensionId) ||
-      tankDef.suspensions[0];
-
-    const canMove = !tank.tracksDamaged && !tank.isFlipped;
-
-    // Module & Crew modifiers
-    const engineMult =
-      tank.modules.engine === 'destroyed' ? 0.25 : tank.modules.engine === 'damaged' ? 0.6 : 1.0;
-    const driverMult = tank.crew.driver === 'injured' ? 0.72 : 1.0;
-    const turboBonus = tankDef.equippedGear.includes('turbo') ? 5 : 0;
-
-    // Real km/h -> m/s world scale (1 km/h ~ 0.34 world units/s)
-    const worldScale = 0.34;
-    const maxSpeedForward = (engine.topSpeed + turboBonus) * worldScale * engineMult * driverMult;
-    const maxSpeedReverse = engine.reverseSpeed * worldScale * engineMult * driverMult;
-
-    // Power-to-weight ratio drives real acceleration curve
-    const hpPerTon = (engine.horsepower * engineMult) / Math.max(10, tankDef.weightTons);
-    const baseAccel = Math.max(3.5, hpPerTon * 0.58) * driverMult * suspension.passability;
-
-    // Basis vectors of tank hull
-    const fwdX = Math.sin(tank.rotationY);
-    const fwdZ = Math.cos(tank.rotationY);
-    const rightX = -fwdZ; // left/right orthogonal axis
-    const rightZ = fwdX;
-
-    // Decompose current world velocity (vx, vz) into forward & lateral components
-    let fwdVel = tank.vx * fwdX + tank.vz * fwdZ;
-    let latVel = tank.vx * rightX + tank.vz * rightZ;
-
-    if (!tank.isAirborne) {
-      // Slope gravity acceleration along longitudinal axis (uphill slows, downhill speeds up)
-      const slopeForce = -22.0 * Math.sin(tank.pitch);
-      fwdVel += slopeForce * dt;
-
-      if (canMove && !handbrake && Math.abs(forwardInput) > 0.05) {
-        if (forwardInput > 0) {
-          // Torque curve: stronger low-gear pull, tapers near top speed
-          const speedRatio = Math.max(0, fwdVel / maxSpeedForward);
-          const torque = baseAccel * Math.max(0.18, 1.15 - speedRatio * 0.85);
-          fwdVel = Math.min(maxSpeedForward, fwdVel + torque * forwardInput * dt);
-        } else {
-          if (fwdVel > 0.5) {
-            // Active braking
-            fwdVel = Math.max(0, fwdVel - baseAccel * 2.2 * dt);
-          } else {
-            const revRatio = Math.max(0, -fwdVel / maxSpeedReverse);
-            const revTorque = baseAccel * 0.85 * Math.max(0.2, 1.1 - revRatio * 0.85);
-            fwdVel = Math.max(-maxSpeedReverse, fwdVel + revTorque * forwardInput * dt);
-          }
-        }
-      } else {
-        // Rolling resistance + handbrake braking
-        const drag = handbrake ? 14.0 : 3.2 / suspension.passability;
-        if (Math.abs(fwdVel) <= drag * dt) {
-          fwdVel = 0;
-        } else {
-          fwdVel -= Math.sign(fwdVel) * drag * dt;
-        }
-      }
-
-      // Lateral track grip (prevents sliding sideways like ice, but allows realistic high-speed drift!)
-      const grip = handbrake ? 3.2 : 9.5 * suspension.passability;
-      latVel *= Math.exp(-grip * dt);
-
-      // Rotational inertia (angular acceleration on tracks)
-      const maxTurnRate =
-        THREE.MathUtils.degToRad(suspension.traverseSpeed) *
-        0.92 *
-        driverMult *
-        (handbrake ? 1.28 : 1.0);
-      const targetTurnSpeed = canMove ? turnInput * maxTurnRate : 0;
-      tank.currentTurnSpeed = THREE.MathUtils.damp(tank.currentTurnSpeed, targetTurnSpeed, 7.5, dt);
-      tank.rotationY += tank.currentTurnSpeed * dt;
-
-      // Centrifugal body roll torque during sharp turns at speed
-      const centrifugalRoll = -tank.currentTurnSpeed * fwdVel * 0.022;
-      tank.rollVel += centrifugalRoll * dt * 12.0;
-
-      // Reconstruct world velocity
-      tank.vx = fwdX * fwdVel + rightX * latVel;
-      tank.vz = fwdZ * fwdVel + rightZ * latVel;
-      tank.speed = fwdVel;
-    } else {
-      // Airborne: preserve horizontal ballistic momentum and minor angular spin
-      tank.rotationY += tank.currentTurnSpeed * 0.35 * dt;
-      tank.speed = fwdVel;
-    }
-
-    // Integrate position
-    const nextX = THREE.MathUtils.clamp(tank.x + tank.vx * dt, -490, 490);
-    const nextZ = THREE.MathUtils.clamp(tank.z + tank.vz * dt, -490, 490);
-
-    // Resolve smooth sliding collisions with rocks/buildings
-    const tankRadius = tankDef.hullWidth * 0.56;
-    const resolved = this.resolveObstacleCollision(tank, nextX, nextZ, tankRadius);
-    tank.x = resolved.x;
-    tank.z = resolved.z;
-  }
-
-  private resolveObstacleCollision(
-    tank: BattleParticipant,
-    nextX: number,
-    nextZ: number,
-    tankRadius: number
-  ): { x: number; z: number } {
-    let x = nextX;
-    let z = nextZ;
-
-    for (const obs of this.terrain.coverObstacles) {
-      const dx = x - obs.x;
-      const dz = z - obs.z;
-      const dist = Math.hypot(dx, dz);
-      const minDist = obs.radius + tankRadius;
-
-      if (dist < minDist && dist > 0.0001) {
-        const nx = dx / dist;
-        const nz = dz / dist;
-        // Push outside obstacle perimeter
-        x = obs.x + nx * minDist;
-        z = obs.z + nz * minDist;
-
-        // Project velocity onto tangent (sliding along obstacle instead of bouncing or sticking!)
-        const vn = tank.vx * nx + tank.vz * nz;
-        if (vn < 0) {
-          tank.vx -= vn * nx * 1.05;
-          tank.vz -= vn * nz * 1.05;
-          // Minor tangential scrape friction
-          tank.vx *= 0.94;
-          tank.vz *= 0.94;
-        }
-      }
-    }
-
-    return { x, z };
-  }
-
-  private updateTankSuspensionAndSlope(tank: BattleParticipant, dt: number) {
-    if (!tank.isAlive) return;
-
-    // Sample terrain at 4 corners around the tank's hull
-    const halfW = tank.tankDef.hullWidth * 0.45;
-    const halfL = tank.tankDef.hullLength * 0.45;
-
-    const cosH = Math.cos(tank.rotationY);
-    const sinH = Math.sin(tank.rotationY);
-
-    const flX = tank.x + sinH * halfL + cosH * halfW;
-    const flZ = tank.z + cosH * halfL - sinH * halfW;
-    const frX = tank.x + sinH * halfL - cosH * halfW;
-    const frZ = tank.z + cosH * halfL + sinH * halfW;
-    const rlX = tank.x - sinH * halfL + cosH * halfW;
-    const rlZ = tank.z - cosH * halfL - sinH * halfW;
-    const rrX = tank.x - sinH * halfL - cosH * halfW;
-    const rrZ = tank.z - cosH * halfL + sinH * halfW;
-
-    const hFL = this.terrain.getHeight(flX, flZ);
-    const hFR = this.terrain.getHeight(frX, frZ);
-    const hRL = this.terrain.getHeight(rlX, rlZ);
-    const hRR = this.terrain.getHeight(rrX, rrZ);
-
-    const avgGroundY = (hFL + hFR + hRL + hRR) * 0.25;
-    const centerGroundY = this.terrain.getHeight(tank.x, tank.z);
-    const groundY = Math.max(centerGroundY, avgGroundY - 0.15);
-
-    // Note: in Euler YXZ with rotation.y = heading and barrel pointing +Z:
-    // Nose-up uphill means negative rotation.x!
-    const terrainSlopePitch = -Math.atan2((hFL + hFR) * 0.5 - (hRL + hRR) * 0.5, halfL * 2);
-    const terrainSlopeRoll = Math.atan2((hFL + hRL) * 0.5 - (hFR + hRR) * 0.5, halfW * 2);
-
-    // Vertical gravity & airborne airtime physics
-    const gravityY = 22.0;
-    tank.verticalVel -= gravityY * dt;
-    tank.y += tank.verticalVel * dt;
-
-    if (tank.y <= groundY) {
-      // Check hard landing impact
-      if (tank.isAirborne && tank.verticalVel < -4.5) {
-        tank.pitchVel += Math.abs(tank.verticalVel) * 0.08; // nose-dive suspension compression
-        this.spawn3DBurst(tank.x, groundY + 0.2, tank.z, 'dust', 8);
-      }
-      tank.y = groundY;
-      tank.verticalVel = 0;
-      tank.isAirborne = false;
-    } else if (tank.y - groundY > 0.35) {
-      tank.isAirborne = true;
-    }
-
-    // Flipped state check (tank rolled over onto side/roof)
-    if (tank.isFlipped) {
-      tank.flipTimer += dt;
-      // Slide to a stop on side/turret with friction
-      tank.vx *= Math.exp(-3.0 * dt);
-      tank.vz *= Math.exp(-3.0 * dt);
-      tank.speed = 0;
-
-      // Auto-recover after 6 seconds or when player presses 'R'
-      if (tank.flipTimer > 6.0 || (tank.isPlayer && this.keys['KeyR'])) {
-        tank.isFlipped = false;
-        tank.flipTimer = 0;
-        tank.roll = terrainSlopeRoll;
-        tank.rollVel = 0;
-        tank.pitch = terrainSlopePitch;
-      }
-      return;
-    }
-
-    if (!tank.isAirborne) {
-      // Spring-damper suspension alignment to ground slope + centrifugal roll
-      const springStiffness = 28.0;
-      const springDamping = 7.5;
-
-      const pitchTorque = (terrainSlopePitch - tank.pitch) * springStiffness - tank.pitchVel * springDamping;
-      const rollTorque = (terrainSlopeRoll - tank.roll) * springStiffness - tank.rollVel * springDamping;
-
-      tank.pitchVel += pitchTorque * dt;
-      tank.rollVel += rollTorque * dt;
-      tank.pitch += tank.pitchVel * dt;
-      tank.roll += tank.rollVel * dt;
-
-      // Check tipping / rollover threshold (~48 deg = 0.84 rad)
-      if (Math.abs(tank.roll) > 0.84 || (Math.abs(terrainSlopeRoll) > 0.78 && Math.abs(tank.speed) > 2.5)) {
-        tank.isFlipped = true;
-        tank.flipTimer = 0;
-        tank.roll = Math.sign(tank.roll || terrainSlopeRoll) * Math.PI * 0.78;
-        soundEngine.playTrackBreak();
-        this.spawnHitEffect(
-          tank.x,
-          tank.y + 1,
-          tank.z,
-          'track_break',
-          '#f59e0b',
-          undefined,
-          'ТАНК ПЕРЕВЕРНУВСЯ!'
-        );
-      }
-    } else {
-      // Mid-air slight nose pitch down due to front weight bias
-      tank.pitchVel += 0.35 * dt;
-      tank.pitch = THREE.MathUtils.clamp(tank.pitch + tank.pitchVel * dt, -0.7, 0.7);
-      tank.roll += tank.rollVel * dt;
-    }
-  }
-
-  private updateTankCollisions(dt: number) {
-    const len = this.participants.length;
-    for (let i = 0; i < len; i++) {
-      const a = this.participants[i];
-      if (!a.isAlive) continue;
-
-      for (let j = i + 1; j < len; j++) {
-        const b = this.participants[j];
-        if (!b.isAlive) continue;
-
-        const dx = b.x - a.x;
-        const dz = b.z - a.z;
-        const dist = Math.hypot(dx, dz);
-        const minSpacing = (a.tankDef.hullWidth + b.tankDef.hullWidth) * 0.56 + 0.35;
-
-        if (dist < minSpacing && dist > 0.001) {
-          const overlap = minSpacing - dist;
-          const nx = dx / dist;
-          const nz = dz / dist;
-
-          const massA = a.tankDef.weightTons;
-          const massB = b.tankDef.weightTons;
-          const totalMass = massA + massB;
-
-          // Positional separation weighted by inverse mass
-          const ratioA = massB / totalMass;
-          const ratioB = massA / totalMass;
-
-          a.x -= nx * overlap * ratioA;
-          a.z -= nz * overlap * ratioA;
-          b.x += nx * overlap * ratioB;
-          b.z += nz * overlap * ratioB;
-
-          // Relative velocity along contact normal (b minus a)
-          const rvx = b.vx - a.vx;
-          const rvz = b.vz - a.vz;
-          const velAlongNormal = rvx * nx + rvz * nz;
-
-          // Only resolve impulse if tanks are moving toward each other
-          if (velAlongNormal < 0) {
-            const restitution = 0.25;
-            const impulseJ = (-(1 + restitution) * velAlongNormal) / (1 / massA + 1 / massB);
-
-            a.vx -= (impulseJ / massA) * nx;
-            a.vz -= (impulseJ / massA) * nz;
-            b.vx += (impulseJ / massB) * nx;
-            b.vz += (impulseJ / massB) * nz;
-
-            // Impact speed magnitude
-            const impactSpeed = Math.abs(velAlongNormal);
-
-            if (impactSpeed > 2.0) {
-              const impactMidX = (a.x + b.x) * 0.5;
-              const impactMidZ = (a.z + b.z) * 0.5;
-              const impactMidY = (a.y + b.y) * 0.5 + 0.9;
-
-              const baseDamage = Math.pow(impactSpeed, 1.75) * 4.5;
-              const damageToA = Math.round(baseDamage * (massB / massA));
-              const damageToB = Math.round(baseDamage * (massA / massB));
-
-              if (a.team !== b.team) {
-                a.currentHP = Math.max(0, a.currentHP - damageToA);
-                b.currentHP = Math.max(0, b.currentHP - damageToB);
-
-                if (a.baseCapturePoints > 0) a.baseCapturePoints = 0;
-                if (b.baseCapturePoints > 0) b.baseCapturePoints = 0;
-
-                soundEngine.playPenetration();
-                this.spawn3DBurst(impactMidX, impactMidY, impactMidZ, 'ricochet', 10);
-                this.spawnHitEffect(
-                  impactMidX,
-                  impactMidY,
-                  impactMidZ,
-                  'ricochet',
-                  '#f59e0b',
-                  Math.max(damageToA, damageToB),
-                  'ТАРАН!'
-                );
-
-                if (a.isPlayer) {
-                  this.addBattleRibbon('ram', `Таран! -${damageToB} HP`, damageToB);
-                } else if (b.isPlayer) {
-                  this.addBattleRibbon('ram', `Таран! -${damageToA} HP`, damageToA);
-                }
-
-                if (a.currentHP <= 0 && a.isAlive) {
-                  a.isAlive = false;
-                  this.spawn3DBurst(a.x, a.y + 1, a.z, 'explosion', 16);
-                  soundEngine.playExplosion();
-                  if (b.isPlayer) this.addBattleRibbon('kill', `Знищено тараном: ${a.name}`);
-                }
-                if (b.currentHP <= 0 && b.isAlive) {
-                  b.isAlive = false;
-                  this.spawn3DBurst(b.x, b.y + 1, b.z, 'explosion', 16);
-                  soundEngine.playExplosion();
-                  if (a.isPlayer) this.addBattleRibbon('kill', `Знищено тараном: ${b.name}`);
-                }
-              }
-            }
-          }
         }
       }
     }
@@ -888,27 +601,32 @@ export class BattleEngine {
     let forwardInput = this.virtualThrottle;
     if (this.keys['KeyW'] || this.keys['ArrowUp']) forwardInput += 1;
     if (this.keys['KeyS'] || this.keys['ArrowDown']) forwardInput -= 1;
-    forwardInput = Math.max(-1, Math.min(1, forwardInput));
+    forwardInput = THREE.MathUtils.clamp(forwardInput, -1, 1);
 
     let turnInput = this.virtualSteer;
     // KeyA (+1 -> +rotationY = Turn LEFT), KeyD (-1 -> -rotationY = Turn RIGHT)
     if (this.keys['KeyA'] || this.keys['ArrowLeft']) turnInput += 1;
     if (this.keys['KeyD'] || this.keys['ArrowRight']) turnInput -= 1;
-    turnInput = Math.max(-1, Math.min(1, turnInput));
+    turnInput = THREE.MathUtils.clamp(turnInput, -1, 1);
 
     const handbrake = Boolean(this.keys['Space']);
 
-    // Run real tank drivetrain physics
-    this.stepTankDrivePhysics(this.player, forwardInput, turnInput, handbrake, dt);
+    stepTankDrivePhysics(
+      this.player,
+      forwardInput,
+      turnInput,
+      handbrake,
+      this.terrain,
+      this.physicsCallbacks,
+      dt
+    );
 
-    // Engine sound feedback
     const maxSpeedForward = engine.topSpeed * 0.34;
     soundEngine.updateEngineSound(
       this.player.speed / maxSpeedForward,
       Math.abs(this.player.speed) > 0.25 || Math.abs(turnInput) > 0.05
     );
 
-    // Gun reload timer (affected by Ammo Rack and Loader!)
     const installedGun =
       tankDef.guns.find((g) => g.id === tankDef.installedGunId) || tankDef.guns[0];
     let reloadDuration = installedGun.reloadTime;
@@ -924,7 +642,6 @@ export class BattleEngine {
       }
     }
 
-    // Reticle dispersion dynamics (affected by Gun module & Gunner crew!)
     const gunDmgMult = this.player.modules.gun !== 'intact' ? 1.85 : 1.0;
     const gunnerMult = this.player.crew.gunner === 'injured' ? 1.35 : 1.0;
     const isStationary = Math.abs(this.player.speed) < 0.25 && Math.abs(turnInput) < 0.05;
@@ -938,24 +655,19 @@ export class BattleEngine {
       isStationary ? aimSpeed : 7.5,
       dt
     );
-
-    // Player firing trigger
-    if (this.isFiringRequested && this.player.reloadProgress >= 1.0) {
-      this.firePlayerGun();
-      this.isFiringRequested = false;
-    } else if (this.isFiringRequested) {
-      // Clear stale request while reloading so gun doesn't auto-fire seconds later
-      this.isFiringRequested = false;
-    }
   }
 
-  private firePlayerGun() {
+  private processPlayerFire() {
+    if (!this.isFiringRequested) return;
+    this.isFiringRequested = false;
+
+    if (!this.player.isAlive || this.player.reloadProgress < 1.0) return;
+
     const meshBundle = this.tankMeshes.get(this.player.id);
     if (!meshBundle) return;
 
     const tankDef = this.player.tankDef;
-    const gun =
-      tankDef.guns.find((g) => g.id === tankDef.installedGunId) || tankDef.guns[0];
+    const gun = tankDef.guns.find((g) => g.id === tankDef.installedGunId) || tankDef.guns[0];
 
     const currentShellType = this.player.activeShell;
     if (this.player.shellsRemaining[currentShellType] <= 0) return;
@@ -964,39 +676,38 @@ export class BattleEngine {
     this.player.reloadProgress = 0;
     this.playerShotsFired++;
 
-    // Ensure world matrices reflect latest barrel pitch/turret yaw
     meshBundle.rootGroup.updateMatrixWorld(true);
+    meshBundle.muzzlePoint.getWorldPosition(this._v1);
+    meshBundle.mantletGroup.getWorldPosition(this._v2);
 
-    const muzzleWorldPos = new THREE.Vector3();
-    const mantletWorldPos = new THREE.Vector3();
-    meshBundle.muzzlePoint.getWorldPosition(muzzleWorldPos);
-    meshBundle.mantletGroup.getWorldPosition(mantletWorldPos);
+    const barrelDir = this._v3.subVectors(this._v1, this._v2).normalize();
+    const fireDir = this._v4;
 
-    // Actual 3D barrel direction (respects real UBN & turret rotation!)
-    const barrelDir = new THREE.Vector3()
-      .subVectors(muzzleWorldPos, mantletWorldPos)
-      .normalize();
+    const isSPG = tankDef.tankClass === 'spg';
+    const shellVelocity = isSPG
+      ? 118
+      : currentShellType === 'APCR'
+      ? 265
+      : currentShellType === 'HE'
+      ? 165
+      : 210;
 
-    // If reticle is within UBN limits, shoot directly at aimTargetPoint for crisp convergence;
-    // otherwise fire along the physical clamped barrel angle!
-    const fireDir = new THREE.Vector3();
-    if (!this.isAimBlockedByUBN) {
-      fireDir.subVectors(this.aimTargetPoint, muzzleWorldPos).normalize();
+    if (isSPG && !this.isAimBlockedByUBN) {
+      // Indirect ballistic arc shot aimed at overhead SPG marker
+      fireDir.copy(barrelDir);
+    } else if (!this.isAimBlockedByUBN) {
+      fireDir.subVectors(this.aimTargetPoint, this._v1).normalize();
     } else {
       fireDir.copy(barrelDir);
     }
 
-    // Apply gun dispersion cone
-    const spreadScale = this.currentDispersion * 0.032;
+    const spreadScale = this.currentDispersion * (isSPG ? 0.045 : 0.032);
     fireDir.x += (Math.random() - 0.5) * spreadScale;
     fireDir.y += (Math.random() - 0.5) * spreadScale;
     fireDir.z += (Math.random() - 0.5) * spreadScale;
     fireDir.normalize();
 
-    // Visible high-speed WoT tracer velocities (units/sec)
-    const shellVelocity =
-      currentShellType === 'APCR' ? 265 : currentShellType === 'HE' ? 165 : 210;
-    const isHeavyGun = gun.damageAP >= 300;
+    const isHeavyGun = gun.damageAP >= 300 || isSPG;
 
     const penetration =
       currentShellType === 'APCR'
@@ -1007,18 +718,17 @@ export class BattleEngine {
 
     const damage = currentShellType === 'HE' ? gun.damageHE : gun.damageAP;
 
-    const projId = `proj_${Date.now()}_${Math.random()}`;
     const proj: Projectile = {
-      id: projId,
+      id: `proj_${Date.now()}_${Math.random()}`,
       shooterId: this.player.id,
       shooterTeam: 'green',
       shellType: currentShellType,
-      startX: muzzleWorldPos.x,
-      startY: muzzleWorldPos.y,
-      startZ: muzzleWorldPos.z,
-      x: muzzleWorldPos.x,
-      y: muzzleWorldPos.y,
-      z: muzzleWorldPos.z,
+      startX: this._v1.x,
+      startY: this._v1.y,
+      startZ: this._v1.z,
+      x: this._v1.x,
+      y: this._v1.y,
+      z: this._v1.z,
       vx: fireDir.x * shellVelocity,
       vy: fireDir.y * shellVelocity,
       vz: fireDir.z * shellVelocity,
@@ -1027,911 +737,420 @@ export class BattleEngine {
       alive: true,
       trail: [],
     };
-    this.projectiles.push(proj);
-    this.createProjectileVisual(proj);
 
-    // Audio, recoil & hull suspension kickback
+    this.ballistics.spawnProjectile(proj);
+
     soundEngine.playCannonShot(isHeavyGun);
     meshBundle.recoilOffset = 0.55;
     this.player.pitchVel -= isHeavyGun ? 0.35 : 0.18;
 
-    // 3D Muzzle blast flash & smoke puff
-    this.spawn3DBurst(muzzleWorldPos.x, muzzleWorldPos.y, muzzleWorldPos.z, 'muzzle', 12);
-    this.spawnHitEffect(muzzleWorldPos.x, muzzleWorldPos.y, muzzleWorldPos.z, 'explosion', '#f59e0b');
+    this.effects.spawn3DBurst(this._v1.x, this._v1.y, this._v1.z, 'muzzle', 12);
+    this.effects.spawnHitEffect(this._v1.x, this._v1.y, this._v1.z, 'explosion', '#f59e0b');
   }
 
-  private updateAI(dt: number) {
-    for (const bot of this.participants) {
-      if (bot.isPlayer || !bot.isAlive) continue;
+  private sync3DMeshes(dt: number) {
+    for (const tank of this.participants) {
+      const bundle = this.tankMeshes.get(tank.id);
+      if (!bundle) continue;
 
-      const meshBundle = this.tankMeshes.get(bot.id);
-      if (!meshBundle) continue;
+      bundle.rootGroup.position.set(tank.x, tank.y, tank.z);
+      bundle.rootGroup.rotation.order = 'YXZ';
+      bundle.rootGroup.rotation.y = tank.rotationY;
+      bundle.rootGroup.rotation.x = tank.pitch;
+      bundle.rootGroup.rotation.z = tank.roll;
 
-      const botDef = bot.tankDef;
-      const gun = botDef.guns.find((g) => g.id === botDef.installedGunId) || botDef.guns[0];
+      bundle.turretGroup.rotation.y = tank.turretRotationY;
+      bundle.mantletGroup.rotation.x = tank.gunElevation;
 
-      // Reload (affected by Ammo Rack & Loader)
-      let reloadDur = gun.reloadTime;
-      if (bot.modules.ammoRack === 'damaged') reloadDur *= 1.65;
-      if (bot.crew.loader === 'injured') reloadDur *= 1.4;
-      if (bot.reloadProgress < 1.0) {
-        bot.reloadProgress += dt / reloadDur;
-        if (bot.reloadProgress >= 1.0) bot.reloadProgress = 1.0;
+      // Differential roadwheel spin & scrolling track belt UVs (+X rotation rolls forward toward +Z)
+      const leftAngle = tank.leftTrackDist / bundle.wheelRadius;
+      const rightAngle = tank.rightTrackDist / bundle.wheelRadius;
+      for (const w of bundle.leftWheels) {
+        w.rotation.x = leftAngle;
       }
+      for (const w of bundle.rightWheels) {
+        w.rotation.x = rightAngle;
+      }
+      if (bundle.steeringWheels.length > 0) {
+        const steerAngle = THREE.MathUtils.clamp(tank.currentTurnSpeed * 0.42, -0.45, 0.45);
+        for (const sw of bundle.steeringWheels) {
+          sw.rotation.y = THREE.MathUtils.damp(sw.rotation.y, steerAngle, 12, dt);
+        }
+      }
+      bundle.leftTrackTexture.offset.y = -(tank.leftTrackDist * 0.45);
+      bundle.rightTrackTexture.offset.y = -(tank.rightTrackDist * 0.45);
 
-      // Find enemy target
-      let bestTarget: BattleParticipant | null = null;
-      let minTargetDist = 99999;
-
-      for (const candidate of this.participants) {
-        if (!candidate.isAlive || candidate.team === bot.team) continue;
-        if (!candidate.isSpotted) continue;
-
-        const dist = Math.hypot(candidate.x - bot.x, candidate.z - bot.z);
-        if (dist < minTargetDist) {
-          minTargetDist = dist;
-          bestTarget = candidate;
+      // Apply scorched wreck visual & persistent dark smoke on destroyed tanks
+      if (!tank.isAlive) {
+        markTankDestroyedVisual(bundle);
+        if (!tank.ammoRackDetonated) {
+          bundle.mantletGroup.rotation.x = Math.max(tank.gunElevation, 0.14);
+        } else if (bundle.turretGroup.position.y < 14) {
+          bundle.turretGroup.position.y += 14 * dt;
+          bundle.turretGroup.rotation.x += 2.8 * dt;
+          bundle.turretGroup.rotation.z += 1.6 * dt;
+        }
+        if (Math.random() < dt * 4.5) {
+          this.effects.spawn3DParticle(
+            tank.x + (Math.random() - 0.5) * 0.9,
+            tank.y + 1.1,
+            tank.z + (Math.random() - 0.5) * 0.9,
+            (Math.random() - 0.5) * 0.8,
+            2.4 + Math.random() * 1.4,
+            (Math.random() - 0.5) * 0.8,
+            Math.random() < 0.18 ? 0xea580c : 0x18181b,
+            0.55,
+            1.65,
+            1.35,
+            -0.6
+          );
         }
       }
 
-      bot.aiTargetId = bestTarget ? bestTarget.id : null;
+      if (bundle.recoilOffset > 0) {
+        bundle.recoilOffset = Math.max(0, bundle.recoilOffset - 2.5 * dt);
+        bundle.gunBarrelMesh.position.z = -bundle.recoilOffset;
+      }
 
-      // Desired navigation target
-      let targetNavX: number;
-      let targetNavZ: number;
-
-      if (bestTarget && minTargetDist < 360) {
-        if (bot.aiRole === 'sniper' && minTargetDist < 130) {
-          const angleAway = Math.atan2(bot.x - bestTarget.x, bot.z - bestTarget.z);
-          targetNavX = bot.x + Math.sin(angleAway) * 90;
-          targetNavZ = bot.z + Math.cos(angleAway) * 90;
-        } else if (bot.aiRole === 'brawler') {
-          targetNavX = bestTarget.x;
-          targetNavZ = bestTarget.z;
-        } else {
-          const flankAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z) + 0.55;
-          targetNavX = bot.x + Math.sin(flankAngle) * 55;
-          targetNavZ = bot.z + Math.cos(flankAngle) * 55;
-        }
+      if (!tank.isAlive) {
+        bundle.rootGroup.visible = true;
       } else {
-        const enemyBase = bot.team === 'green' ? this.mapData.redBase : this.mapData.greenBase;
-        targetNavX = enemyBase.x;
-        targetNavZ = enemyBase.z;
-      }
-
-      // Desired steering & throttle inputs for real drivetrain physics
-      const desiredAngle = Math.atan2(targetNavX - bot.x, targetNavZ - bot.z);
-      let angleDiff = desiredAngle - bot.rotationY;
-      while (angleDiff > Math.PI) angleDiff -= Math.PI * 2;
-      while (angleDiff < -Math.PI) angleDiff += Math.PI * 2;
-
-      let steerInput = THREE.MathUtils.clamp(angleDiff * 2.2, -1, 1);
-      let throttleInput = Math.abs(angleDiff) < 0.85 ? 0.95 : 0.25;
-
-      // Look-ahead obstacle avoidance
-      const probeX = bot.x + Math.sin(bot.rotationY) * 7.5;
-      const probeZ = bot.z + Math.cos(bot.rotationY) * 7.5;
-      if (this.checkObstacleCollision(probeX, probeZ, 2.8)) {
-        steerInput = angleDiff >= 0 ? 1 : -1;
-        throttleInput = 0.5;
-      }
-
-      // Stop advancing cleanly when already close in sniper role
-      if (bestTarget && bot.aiRole === 'sniper' && minTargetDist < 180 && minTargetDist >= 130) {
-        throttleInput = 0;
-      }
-
-      this.stepTankDrivePhysics(bot, throttleInput, steerInput, false, dt);
-
-      // Turret & Barrel Elevation aim at target
-      if (bestTarget) {
-        const targetWorldAngle = Math.atan2(bestTarget.x - bot.x, bestTarget.z - bot.z);
-        let turretRelativeAngle = targetWorldAngle - bot.rotationY;
-        while (turretRelativeAngle > Math.PI) turretRelativeAngle -= Math.PI * 2;
-        while (turretRelativeAngle < -Math.PI) turretRelativeAngle += Math.PI * 2;
-
-        if (botDef.tankClass === 'destroyer') {
-          turretRelativeAngle = THREE.MathUtils.clamp(turretRelativeAngle, -0.32, 0.32);
-        }
-
-        const turretMult = bot.modules.turretRing === 'damaged' ? 0.45 : 1.0;
-        const turretTurnSpeed = THREE.MathUtils.degToRad(30) * turretMult * dt;
-        const diff = turretRelativeAngle - bot.turretRotationY;
-        if (Math.abs(diff) > 0.03) {
-          bot.turretRotationY += Math.sign(diff) * Math.min(Math.abs(diff), turretTurnSpeed);
-        }
-
-        // Compute realistic gun elevation in mantlet space
-        const dx = bestTarget.x - bot.x;
-        const dz = bestTarget.z - bot.z;
-        const dy = (bestTarget.y + 1.2) - (bot.y + 1.8);
-        const horizDist = Math.max(1, Math.hypot(dx, dz));
-        const desiredRotX = -Math.atan2(dy, horizDist);
-        const minRotX = -THREE.MathUtils.degToRad(botDef.gunElevationDeg || 22);
-        const maxRotX = THREE.MathUtils.degToRad(botDef.gunDepressionDeg || 8);
-        bot.gunElevation = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
-
-        // Fire when aligned
-        if (Math.abs(diff) < 0.14 && bot.reloadProgress >= 1.0 && minTargetDist < 310) {
-          this.fireBotGun(bot, bestTarget);
-        }
+        bundle.rootGroup.visible = tank.team === 'green' || tank.isSpotted;
       }
     }
   }
 
-  private fireBotGun(bot: BattleParticipant, target: BattleParticipant) {
-    const meshBundle = this.tankMeshes.get(bot.id);
-    if (!meshBundle) return;
+  private updateCameraAndAim(dt: number) {
+    if (!this.player) return;
 
-    const gun =
-      bot.tankDef.guns.find((g) => g.id === bot.tankDef.installedGunId) || bot.tankDef.guns[0];
+    const isSPG = this.player.tankDef.tankClass === 'spg';
+    const isSpgOverhead = isSPG && this.isSniperMode && this.player.isAlive;
 
-    bot.reloadProgress = 0;
-    meshBundle.rootGroup.updateMatrixWorld(true);
-
-    const muzzleWorldPos = new THREE.Vector3();
-    meshBundle.muzzlePoint.getWorldPosition(muzzleWorldPos);
-
-    // Aim at enemy hull/turret center with realistic dispersion
-    const targetCenter = new THREE.Vector3(target.x, target.y + 1.25, target.z);
-    const fireDir = this._scratchVec1.subVectors(targetCenter, muzzleWorldPos).normalize();
-    const gunSpread = bot.modules.gun !== 'intact' ? 0.08 : 0.038;
-    fireDir.x += (Math.random() - 0.5) * gunSpread;
-    fireDir.y += (Math.random() - 0.5) * (gunSpread * 0.75);
-    fireDir.z += (Math.random() - 0.5) * gunSpread;
-    fireDir.normalize();
-
-    const shellVelocity = 205;
-    const proj: Projectile = {
-      id: `bot_proj_${Date.now()}_${Math.random()}`,
-      shooterId: bot.id,
-      shooterTeam: bot.team,
-      shellType: 'AP',
-      startX: muzzleWorldPos.x,
-      startY: muzzleWorldPos.y,
-      startZ: muzzleWorldPos.z,
-      x: muzzleWorldPos.x,
-      y: muzzleWorldPos.y,
-      z: muzzleWorldPos.z,
-      vx: fireDir.x * shellVelocity,
-      vy: fireDir.y * shellVelocity,
-      vz: fireDir.z * shellVelocity,
-      penetration: gun.penetrationAP,
-      damage: gun.damageAP,
-      alive: true,
-      trail: [],
-    };
-    this.projectiles.push(proj);
-    this.createProjectileVisual(proj);
-    this.spawn3DBurst(muzzleWorldPos.x, muzzleWorldPos.y, muzzleWorldPos.z, 'muzzle', 7);
-
-    meshBundle.recoilOffset = 0.4;
-    bot.pitchVel -= 0.16;
-  }
-
-  private createProjectileVisual(proj: Projectile) {
-    const group = new THREE.Group();
-    group.position.set(proj.x, proj.y, proj.z);
-
-    const colorHex =
-      proj.shellType === 'APCR' ? 0x38bdf8 : proj.shellType === 'HE' ? 0xf97316 : 0xfacc15;
-    const tailHex =
-      proj.shellType === 'APCR' ? 0xe0f2fe : proj.shellType === 'HE' ? 0xfef08a : 0xfef9c3;
-
-    // Bright visible glowing warhead core
-    const headGeo = new THREE.CylinderGeometry(0.11, 0.15, 1.8, 8);
-    headGeo.rotateX(Math.PI / 2);
-    const headMat = new THREE.MeshBasicMaterial({ color: tailHex });
-    const headMesh = new THREE.Mesh(headGeo, headMat);
-    group.add(headMesh);
-
-    // Long incandescent tracer tail so shells are unmistakable in flight
-    const tailGeo = new THREE.CylinderGeometry(0.03, 0.17, 5.2, 8);
-    tailGeo.rotateX(Math.PI / 2);
-    tailGeo.translate(0, 0, -2.8);
-    const tailMat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.88,
-      depthWrite: false,
-    });
-    const tailMesh = new THREE.Mesh(tailGeo, tailMat);
-    group.add(tailMesh);
-
-    const dir = this._scratchVec1.set(proj.vx, proj.vy, proj.vz).normalize();
-    group.quaternion.setFromUnitVectors(this._scratchVec2.set(0, 0, 1), dir);
-
-    this.projectileGroup.add(group);
-    this.projectileMeshes.set(proj.id, group);
-  }
-
-  private removeProjectileVisual(projId: string) {
-    const meshGroup = this.projectileMeshes.get(projId);
-    if (meshGroup) {
-      this.projectileGroup.remove(meshGroup);
-      meshGroup.traverse((child) => {
-        if (child instanceof THREE.Mesh) {
-          child.geometry.dispose();
-          if (Array.isArray(child.material)) child.material.forEach((m) => m.dispose());
-          else child.material.dispose();
-        }
-      });
-      this.projectileMeshes.delete(projId);
-    }
-  }
-
-  private spawn3DParticle(
-    x: number,
-    y: number,
-    z: number,
-    vx: number,
-    vy: number,
-    vz: number,
-    colorHex: number,
-    scaleStart: number,
-    scaleEnd: number,
-    maxLife: number,
-    gravity: number
-  ) {
-    if (this.activeParticles.length > 260) {
-      const oldest = this.activeParticles.shift();
-      if (oldest) {
-        this.effectsGroup.remove(oldest.mesh);
-        oldest.mesh.geometry.dispose();
-        (oldest.mesh.material as THREE.Material).dispose();
-      }
-    }
-
-    const geo = new THREE.DodecahedronGeometry(0.45, 0);
-    const mat = new THREE.MeshBasicMaterial({
-      color: colorHex,
-      transparent: true,
-      opacity: 0.9,
-      depthWrite: false,
-    });
-    const mesh = new THREE.Mesh(geo, mat);
-    mesh.position.set(x, y, z);
-    mesh.scale.setScalar(scaleStart);
-    this.effectsGroup.add(mesh);
-
-    this.activeParticles.push({
-      mesh,
-      vx,
-      vy,
-      vz,
-      life: 0,
-      maxLife,
-      gravity,
-      scaleStart,
-      scaleEnd,
-    });
-  }
-
-  private spawn3DBurst(
-    x: number,
-    y: number,
-    z: number,
-    kind: 'muzzle' | 'penetration' | 'ricochet' | 'explosion' | 'dust',
-    count: number
-  ) {
-    for (let i = 0; i < count; i++) {
-      const speed = kind === 'ricochet' ? 14 : kind === 'explosion' ? 11 : kind === 'muzzle' ? 7 : 5;
-      const vx = (Math.random() - 0.5) * speed * 2;
-      const vy = Math.random() * speed * 1.1 + (kind === 'dust' ? 1.5 : 0.8);
-      const vz = (Math.random() - 0.5) * speed * 2;
-
-      let color = 0xf59e0b;
-      let scaleStart = 0.5;
-      let scaleEnd = 1.6;
-      let maxLife = 0.45;
-      let grav = 8.0;
-
-      if (kind === 'muzzle') {
-        color = i % 2 === 0 ? 0xfbbf24 : 0x78716c;
-        scaleStart = i % 2 === 0 ? 0.65 : 0.9;
-        scaleEnd = i % 2 === 0 ? 0.2 : 2.2;
-        maxLife = i % 2 === 0 ? 0.22 : 0.65;
-        grav = -1.5;
-      } else if (kind === 'ricochet') {
-        color = i % 2 === 0 ? 0xfef08a : 0xf97316;
-        scaleStart = 0.35;
-        scaleEnd = 0.05;
-        maxLife = 0.35 + Math.random() * 0.2;
-        grav = 16.0;
-      } else if (kind === 'penetration') {
-        color = i % 3 === 0 ? 0xef4444 : i % 3 === 1 ? 0xfbbf24 : 0x262626;
-        scaleStart = 0.55;
-        scaleEnd = 1.4;
-        maxLife = 0.55 + Math.random() * 0.25;
-        grav = 4.0;
-      } else if (kind === 'explosion') {
-        color = i % 3 === 0 ? 0xf97316 : i % 3 === 1 ? 0xfacc15 : 0x1f2937;
-        scaleStart = 1.1;
-        scaleEnd = 3.2;
-        maxLife = 0.75 + Math.random() * 0.4;
-        grav = -2.0;
-      } else if (kind === 'dust') {
-        color = 0x78716c;
-        scaleStart = 0.7;
-        scaleEnd = 2.0;
-        maxLife = 0.55;
-        grav = 1.5;
+    if (isSpgOverhead) {
+      if (!this.wasSpgMode) {
+        this.wasSpgMode = true;
+        // Initialize strategic artillery aim 160m ahead of tank or near red base
+        const fwdX = Math.sin(this.player.rotationY);
+        const fwdZ = Math.cos(this.player.rotationY);
+        this.spgAimX = THREE.MathUtils.clamp(this.player.x + fwdX * 180, -450, 450);
+        this.spgAimZ = THREE.MathUtils.clamp(this.player.z + fwdZ * 180, -450, 450);
       }
 
-      this.spawn3DParticle(x, y, z, vx, vy, vz, color, scaleStart, scaleEnd, maxLife, grav);
-    }
-  }
+      // Pan overhead artillery reticle using mouseLookDelta aligned with map direction
+      const panSpeed = 0.48 / Math.max(1, this.sniperZoomLevel * 0.65);
+      const viewFwdX = -Math.sin(this.cameraYaw);
+      const viewFwdZ = -Math.cos(this.cameraYaw);
+      const viewRightX = Math.cos(this.cameraYaw);
+      const viewRightZ = -Math.sin(this.cameraYaw);
 
-  private spawnArmorImpactHole(
-    target: BattleParticipant,
-    worldPoint: THREE.Vector3,
-    worldNormal: THREE.Vector3,
-    isPenetrated: boolean,
-    hitObject?: THREE.Object3D
-  ) {
-    const bundle = this.tankMeshes.get(target.id);
-    if (!bundle) return;
-
-    bundle.rootGroup.updateMatrixWorld(true);
-
-    // Attach to turretGroup if hit is on turret/mantlet so hole rotates with turret!
-    let attachToTurret = false;
-    let cur: THREE.Object3D | null | undefined = hitObject;
-    while (cur) {
-      if (cur === bundle.turretGroup) {
-        attachToTurret = true;
-        break;
-      }
-      cur = cur.parent;
-    }
-    if (!hitObject && worldPoint.y - target.y >= 1.35) {
-      attachToTurret = true;
-    }
-
-    const parentGroup = attachToTurret ? bundle.turretGroup : bundle.hullGroup;
-
-    // Convert world hit point and normal to parentGroup's local space
-    const localPos = parentGroup.worldToLocal(worldPoint.clone());
-    const worldPointPlusNormal = worldPoint.clone().add(worldNormal);
-    const localPlusNormal = parentGroup.worldToLocal(worldPointPlusNormal);
-    const localNormal = localPlusNormal.sub(localPos).normalize();
-    if (localNormal.lengthSq() < 0.01) localNormal.set(0, 1, 0);
-
-    // Push slightly outward along surface normal to eliminate Z-fighting
-    localPos.addScaledVector(localNormal, 0.03);
-
-    const holeGroup = new THREE.Mesh(
-      new THREE.CylinderGeometry(isPenetrated ? 0.16 : 0.12, isPenetrated ? 0.16 : 0.12, 0.035, 12),
-      new THREE.MeshBasicMaterial({
-        color: isPenetrated ? 0x09090b : 0x94a3b8,
-        polygonOffset: true,
-        polygonOffsetFactor: -2,
-      })
-    );
-    holeGroup.position.copy(localPos);
-    holeGroup.quaternion.setFromUnitVectors(new THREE.Vector3(0, 1, 0), localNormal);
-
-    // Glowing molten armor rim on penetration / dark dent core on ricochet
-    const rimMesh = new THREE.Mesh(
-      isPenetrated
-        ? new THREE.CylinderGeometry(0.24, 0.24, 0.018, 12)
-        : new THREE.BoxGeometry(0.32, 0.02, 0.09),
-      new THREE.MeshBasicMaterial({
-        color: isPenetrated ? 0xea580c : 0x334155,
-        polygonOffset: true,
-        polygonOffsetFactor: -1,
-      })
-    );
-    rimMesh.position.set(0, -0.005, 0);
-    holeGroup.add(rimMesh);
-
-    parentGroup.add(holeGroup);
-
-    const list = this.tankDecals.get(target.id) || [];
-    list.push(holeGroup);
-    if (list.length > 16) {
-      const oldest = list.shift();
-      if (oldest && oldest.parent) {
-        oldest.parent.remove(oldest);
-        oldest.traverse((c) => {
-          if (c instanceof THREE.Mesh) {
-            c.geometry.dispose();
-            (c.material as THREE.Material).dispose();
-          }
-        });
-      }
-    }
-    this.tankDecals.set(target.id, list);
-  }
-
-  private updateProjectiles(dt: number) {
-    const gravity = 9.81 * 1.45; // realistic ballistic arc
-
-    for (let i = this.projectiles.length - 1; i >= 0; i--) {
-      const proj = this.projectiles[i];
-      if (!proj.alive) {
-        this.removeProjectileVisual(proj.id);
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      if (proj.trail.length < 10) {
-        proj.trail.push({ x: proj.x, y: proj.y, z: proj.z });
-      } else {
-        proj.trail.shift();
-        proj.trail.push({ x: proj.x, y: proj.y, z: proj.z });
-      }
-
-      const prevPos = this._scratchVec1.set(proj.x, proj.y, proj.z);
-
-      proj.vy -= gravity * dt;
-      proj.x += proj.vx * dt;
-      proj.y += proj.vy * dt;
-      proj.z += proj.vz * dt;
-
-      const curPos = this._scratchVec2.set(proj.x, proj.y, proj.z);
-      const segVec = this._scratchVec3.subVectors(curPos, prevPos);
-      const segLen = segVec.length();
-      const segDir = segLen > 0.0001 ? segVec.clone().divideScalar(segLen) : this._scratchVec4.set(0, 0, 1);
-
-      // Update 3D tracer mesh & spawn subtle smoke trail
-      const vis = this.projectileMeshes.get(proj.id);
-      if (vis) {
-        vis.position.copy(curPos);
-        vis.quaternion.setFromUnitVectors(this._scratchVec4.set(0, 0, 1), segDir);
-      }
-      if (Math.random() < 0.75) {
-        this.spawn3DParticle(
-          proj.x,
-          proj.y,
-          proj.z,
-          (Math.random() - 0.5) * 0.4,
-          0.3,
-          (Math.random() - 0.5) * 0.4,
-          0xd4d4d8,
-          0.22,
-          0.55,
-          0.28,
-          -0.2
-        );
-      }
-
-      // 1. Tank Raycast Collision (Anti-tunneling continuous segment check!)
-      let hitTank: BattleParticipant | null = null;
-      let hitPoint: THREE.Vector3 | null = null;
-      let hitNormal: THREE.Vector3 | null = null;
-      let hitObject: THREE.Object3D | undefined;
-      let bestDist = segLen + 0.6;
-
-      this._scratchRaycaster.set(prevPos, segDir);
-      this._scratchRaycaster.near = 0;
-      this._scratchRaycaster.far = bestDist;
-
-      for (const tank of this.participants) {
-        if (!tank.isAlive || tank.id === proj.shooterId) continue;
-        if (tank.team === proj.shooterTeam) continue;
-
-        // Fast broadphase proximity filter
-        const midX = (prevPos.x + curPos.x) * 0.5;
-        const midZ = (prevPos.z + curPos.z) * 0.5;
-        const broadDist = Math.hypot(midX - tank.x, midZ - tank.z);
-        if (broadDist > tank.tankDef.hullLength + segLen * 0.5 + 2.5) continue;
-
-        const bundle = this.tankMeshes.get(tank.id);
-        if (!bundle) continue;
-
-        bundle.rootGroup.updateMatrixWorld(true);
-        const hits = this._scratchRaycaster.intersectObjects(
-          [bundle.hullGroup, bundle.turretGroup],
-          true
-        );
-
-        if (hits.length > 0 && hits[0].distance < bestDist) {
-          bestDist = hits[0].distance;
-          hitTank = tank;
-          hitPoint = hits[0].point.clone();
-          hitObject = hits[0].object;
-          if (hits[0].face) {
-            const nMat = new THREE.Matrix3().getNormalMatrix(hits[0].object.matrixWorld);
-            hitNormal = hits[0].face.normal.clone().applyMatrix3(nMat).normalize();
-          } else {
-            hitNormal = segDir.clone().negate();
-          }
-        }
-      }
-
-      if (hitTank && hitPoint && hitNormal) {
-        proj.x = hitPoint.x;
-        proj.y = hitPoint.y;
-        proj.z = hitPoint.z;
-        proj.alive = false;
-        this.processArmorHit(proj, hitTank, hitPoint, hitNormal, hitObject);
-        this.removeProjectileVisual(proj.id);
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      // 2. Terrain impact check
-      const groundY = this.terrain.getHeight(proj.x, proj.z);
-      if (proj.y <= groundY) {
-        proj.alive = false;
-        this.spawn3DBurst(proj.x, groundY + 0.25, proj.z, 'dust', 10);
-        this.spawnHitEffect(proj.x, groundY, proj.z, 'explosion', '#78716c');
-        this.removeProjectileVisual(proj.id);
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      // 3. Obstacle impact check
-      let hitObstacle = false;
-      for (const obs of this.terrain.coverObstacles) {
-        const d = Math.hypot(proj.x - obs.x, proj.z - obs.z);
-        if (d < obs.radius && proj.y < this.terrain.getHeight(obs.x, obs.z) + obs.height) {
-          hitObstacle = true;
-          proj.alive = false;
-          this.spawn3DBurst(proj.x, proj.y, proj.z, 'ricochet', 7);
-          this.spawnHitEffect(proj.x, proj.y, proj.z, 'ricochet', '#f59e0b');
-          soundEngine.playRicochet();
-          break;
-        }
-      }
-      if (hitObstacle) {
-        this.removeProjectileVisual(proj.id);
-        this.projectiles.splice(i, 1);
-        continue;
-      }
-
-      // 4. Out of bounds check
-      if (Math.abs(proj.x) > 650 || Math.abs(proj.z) > 650 || proj.y < -100) {
-        proj.alive = false;
-        this.removeProjectileVisual(proj.id);
-        this.projectiles.splice(i, 1);
-      }
-    }
-  }
-
-  public getArmorZoneAtHit(
-    target: BattleParticipant,
-    hitPoint: THREE.Vector3,
-    shotDir: THREE.Vector3
-  ): {
-    zoneName: string;
-    nominalArmor: number;
-    effectiveArmor: number;
-    isRicochet: boolean;
-    isTrackHit: boolean;
-  } {
-    const def = target.tankDef;
-    const dx = hitPoint.x - target.x;
-    const dy = hitPoint.y - target.y;
-    const dz = hitPoint.z - target.z;
-
-    const cosR = Math.cos(-target.rotationY);
-    const sinR = Math.sin(-target.rotationY);
-    const localX = dx * cosR - dz * sinR;
-    const localZ = dx * sinR + dz * cosR;
-    const localY = dy;
-
-    const lDirX = shotDir.x * cosR - shotDir.z * sinR;
-    const lDirZ = shotDir.x * sinR + shotDir.z * cosR;
-    const lDirY = shotDir.y;
-    const lDir = this._scratchVec3.set(lDirX, lDirY, lDirZ).normalize();
-
-    let zoneName = 'ВЛД (Верхній бронелист)';
-    let nominalArmor = def.armorHullFront;
-    const surfaceNormal = this._scratchVec4.set(0, 0.6, 0.8).normalize();
-    let isTrackHit = false;
-
-    if (localY < 0.82 && Math.abs(localX) > def.hullWidth * 0.32) {
-      zoneName = 'Гусениці';
-      nominalArmor = def.armorTracks || 25;
-      surfaceNormal.set(Math.sign(localX), 0, 0);
-      isTrackHit = true;
-    } else if (localY >= 1.35) {
-      if (localY > 1.95 && Math.abs(localX) < 0.65) {
-        zoneName = 'Лючок командира';
-        nominalArmor = def.armorCupola || 60;
-        surfaceNormal.set(localX * 0.8, 0.6, localZ * 0.8).normalize();
-      } else if (localZ > 0.1) {
-        if (Math.abs(localX) < 0.5) {
-          zoneName = 'Маска гармати';
-          nominalArmor = def.armorTurretMantlet || 165;
-          surfaceNormal.set(localX * 0.3, 0.1, 0.95).normalize();
-        } else {
-          zoneName = 'Щоки башти';
-          nominalArmor = def.armorTurretFront;
-          surfaceNormal.set(Math.sign(localX) * 0.5, 0.2, 0.84).normalize();
-        }
-      } else if (Math.abs(localX) > 0.75) {
-        zoneName = 'Борт башти';
-        nominalArmor = def.armorTurretSides;
-        surfaceNormal.set(Math.sign(localX), 0.1, 0).normalize();
-      } else {
-        zoneName = 'Корма башти';
-        nominalArmor = def.armorTurretRear;
-        surfaceNormal.set(0, 0, -1);
-      }
-    } else {
-      if (localZ > 0.45) {
-        if (localY < 0.92) {
-          zoneName = 'НЛД (Нижній бронелист)';
-          nominalArmor = def.armorHullLowerGlacis || Math.round(def.armorHullFront * 0.65);
-          surfaceNormal.set(0, -0.35, 0.94).normalize();
-        } else {
-          zoneName = 'ВЛД (Верхній бронелист)';
-          nominalArmor = def.armorHullFront;
-          surfaceNormal.set(0, 0.65, 0.75).normalize();
-        }
-      } else if (Math.abs(localX) > def.hullWidth * 0.35) {
-        zoneName = 'Борт корпусу';
-        nominalArmor = def.armorHullSides;
-        surfaceNormal.set(Math.sign(localX), 0, 0);
-      } else {
-        zoneName = 'Корма корпусу (Двигун)';
-        nominalArmor = def.armorHullRear;
-        surfaceNormal.set(0, 0.1, -1).normalize();
-      }
-    }
-
-    const cosTheta = Math.max(0.12, Math.abs(lDir.dot(surfaceNormal)));
-    const effectiveArmor = Math.round(nominalArmor / cosTheta);
-    const isRicochet = cosTheta < 0.32;
-
-    return {
-      zoneName,
-      nominalArmor,
-      effectiveArmor,
-      isRicochet,
-      isTrackHit,
-    };
-  }
-
-  private rollInternalModuleAndCrewDamage(
-    target: BattleParticipant,
-    zoneName: string,
-    isShooterPlayer: boolean,
-    shooter?: BattleParticipant
-  ): boolean {
-    let ammoRackDetonated = false;
-
-    const reportCrit = (label: string, type: BattleRibbon['type'] = 'crit') => {
-      if (isShooterPlayer) {
-        this.addBattleRibbon(type, label);
-      } else if (target.isPlayer) {
-        this.addBattleRibbon(type, label);
-      }
-    };
-
-    const r = Math.random();
-
-    if (zoneName.includes('Корма корпусу')) {
-      if (r < 0.55) {
-        target.modules.engine = target.modules.engine === 'damaged' ? 'destroyed' : 'damaged';
-        target.engineDamaged = true;
-        reportCrit(target.isPlayer ? 'Двигун пошкоджено!' : 'Крит: Двигун!');
-      } else {
-        target.modules.fuelTank = 'damaged';
-        reportCrit(target.isPlayer ? 'Паливний бак пробито!' : 'Крит: Паливний бак!');
-      }
-      if (!target.isOnFire && Math.random() < 0.36) {
-        target.isOnFire = true;
-        target.fireTimer = 5.0;
-        reportCrit(target.isPlayer ? 'ПОЖЕЖА В ТАНКУ! [6]' : 'Ворог горить!', 'fire');
-      }
-    } else if (zoneName.includes('Борт корпусу') || zoneName.includes('башти')) {
-      if (r < 0.42) {
-        if (target.modules.ammoRack === 'damaged' && Math.random() < 0.55) {
-          ammoRackDetonated = true;
-        } else {
-          target.modules.ammoRack = 'damaged';
-          reportCrit(target.isPlayer ? 'Боєукладка пошкоджена!' : 'Крит: Боєукладка!');
-        }
-      } else if (r < 0.65 && zoneName.includes('Борт корпусу')) {
-        target.modules.fuelTank = 'damaged';
-        if (!target.isOnFire && Math.random() < 0.28) {
-          target.isOnFire = true;
-          target.fireTimer = 5.0;
-          reportCrit(target.isPlayer ? 'ПОЖЕЖА В ТАНКУ! [6]' : 'Ворог горить!', 'fire');
-        }
-      } else if (zoneName.includes('башти') && r < 0.85) {
-        target.crew.loader = 'injured';
-        reportCrit(target.isPlayer ? 'Заряджаючий контужений! [5]' : 'Крит: Заряджаючий!');
-      }
-    } else if (zoneName.includes('Маска') || zoneName.includes('Щоки')) {
-      if (r < 0.35) {
-        target.modules.gun = 'damaged';
-        target.gunDamaged = true;
-        reportCrit(target.isPlayer ? 'Гармата пошкоджена!' : 'Крит: Гармата!');
-      } else if (r < 0.6) {
-        target.modules.turretRing = 'damaged';
-        reportCrit(target.isPlayer ? 'Поворот башти заклинило!' : 'Крит: Механізм башти!');
-      } else if (r < 0.82) {
-        target.crew.gunner = 'injured';
-        reportCrit(target.isPlayer ? 'Навідник поранений! [5]' : 'Крит: Навідник!');
-      }
-    } else if (zoneName.includes('Лючок')) {
-      if (r < 0.55) {
-        target.crew.commander = 'injured';
-        reportCrit(target.isPlayer ? 'Командир поранений! [5]' : 'Крит: Командир!');
-      } else {
-        target.modules.optics = 'damaged';
-        reportCrit(target.isPlayer ? 'Прилади спостереження розбиті!' : 'Крит: Триплекси!');
-      }
-    } else if (zoneName.includes('ВЛД') || zoneName.includes('НЛД')) {
-      if (r < 0.38) {
-        target.crew.driver = 'injured';
-        reportCrit(target.isPlayer ? 'Мехвод поранений! [5]' : 'Крит: Мехвод!');
-      } else if (r < 0.58) {
-        target.modules.engine = 'damaged';
-        target.engineDamaged = true;
-        reportCrit(target.isPlayer ? 'Двигун зачеплено!' : 'Крит: Двигун!');
-      } else if (r < 0.72) {
-        if (target.modules.ammoRack === 'damaged' && Math.random() < 0.35) {
-          ammoRackDetonated = true;
-        } else {
-          target.modules.ammoRack = 'damaged';
-        }
-      }
-    }
-
-    if (ammoRackDetonated) {
-      target.ammoRackDetonated = true;
-      const bonusDmg = target.currentHP;
-      if (shooter) shooter.damageDealt += bonusDmg;
-      target.currentHP = 0;
-      if (isShooterPlayer) {
-        this.addBattleRibbon('ammo_rack', `БОЄУКЛАДКА! -${bonusDmg} HP`, bonusDmg);
-      } else if (target.isPlayer) {
-        this.addBattleRibbon('ammo_rack', 'ВИБУХ БОЄУКЛАДКИ!');
-      }
-    }
-
-    return ammoRackDetonated;
-  }
-
-  private processArmorHit(
-    proj: Projectile,
-    target: BattleParticipant,
-    worldHitPoint?: THREE.Vector3,
-    worldHitNormal?: THREE.Vector3,
-    hitObject?: THREE.Object3D
-  ) {
-    const isShooterPlayer = proj.shooterId === this.player.id;
-    if (isShooterPlayer) this.playerShotsHit++;
-
-    const shooter = this.participants.find((p) => p.id === proj.shooterId);
-
-    const hitPoint = worldHitPoint ? worldHitPoint.clone() : new THREE.Vector3(proj.x, proj.y, proj.z);
-    const hitNormal = worldHitNormal
-      ? worldHitNormal.clone()
-      : new THREE.Vector3(-proj.vx, -proj.vy, -proj.vz).normalize();
-    const shotDir = this._scratchVec6.set(proj.vx, proj.vy, proj.vz).normalize();
-    const zoneInfo = this.getArmorZoneAtHit(target, hitPoint, shotDir);
-
-    // Track damage handling
-    if (zoneInfo.isTrackHit) {
-      target.modules.tracks = 'destroyed';
-      if (!target.tracksDamaged) {
-        target.tracksDamaged = true;
-        target.tracksRepairTimer = 6.0;
-        this.spawnHitEffect(hitPoint.x, hitPoint.y, hitPoint.z, 'track_break', '#fbbf24', undefined, 'ГУСЕНИЦЯ ЗБИТА');
-        if (isShooterPlayer) {
-          soundEngine.playTrackBreak();
-          soundEngine.playRadioCue('track_damaged');
-          this.addBattleRibbon('crit', 'Гусениця збита!');
-        }
-      }
-    }
-
-    // Check Auto-ricochet
-    if (zoneInfo.isRicochet && proj.shellType !== 'HE' && !zoneInfo.isTrackHit) {
-      target.damageBlocked += proj.damage;
-      this.spawnArmorImpactHole(target, hitPoint, hitNormal, false, hitObject);
-      this.spawn3DBurst(hitPoint.x, hitPoint.y, hitPoint.z, 'ricochet', 9);
-      this.spawnHitEffect(
-        hitPoint.x,
-        hitPoint.y,
-        hitPoint.z,
-        'ricochet',
-        '#f59e0b',
-        undefined,
-        `РИКОШЕТ: ${zoneInfo.zoneName}`
+      this.spgAimX = THREE.MathUtils.clamp(
+        this.spgAimX + (viewRightX * this.mouseLookDelta.x - viewFwdX * this.mouseLookDelta.y) * panSpeed,
+        -475,
+        475
       );
-      if (isShooterPlayer) {
-        soundEngine.playRicochet();
-        soundEngine.playRadioCue('ricochet');
-        this.addBattleRibbon('ricochet', `Рикошет (${zoneInfo.zoneName})`);
+      this.spgAimZ = THREE.MathUtils.clamp(
+        this.spgAimZ + (viewRightZ * this.mouseLookDelta.x - viewFwdZ * this.mouseLookDelta.y) * panSpeed,
+        -475,
+        475
+      );
+      this.mouseLookDelta.x = 0;
+      this.mouseLookDelta.y = 0;
+    } else {
+      this.wasSpgMode = false;
+      const mouseSens = this.isSniperMode ? 0.0014 : 0.0022;
+      this.cameraYaw -= this.mouseLookDelta.x * mouseSens;
+      this.cameraPitch = THREE.MathUtils.clamp(
+        this.cameraPitch + this.mouseLookDelta.y * mouseSens,
+        -0.42,
+        0.78
+      );
+      this.mouseLookDelta.x = 0;
+      this.mouseLookDelta.y = 0;
+    }
+
+    // Postmortem Spectator Mode when player tank is destroyed: freeze turret & follow alive allies
+    if (!this.player.isAlive) {
+      this.isSniperMode = false;
+      this.sniperZoomLevel = 1;
+      this.targetTankName = '';
+      this.penetrationIndicator = 'none';
+      this.isAimBlockedByUBN = false;
+
+      const curSpec = this.spectatingTargetId
+        ? this.participants.find((p) => p.id === this.spectatingTargetId)
+        : null;
+
+      if (!curSpec || !curSpec.isAlive) {
+        if (this.deathSpectateTimer > 0) {
+          this.deathSpectateTimer -= dt;
+        } else {
+          this.cycleSpectator(1);
+        }
       }
+
+      const focusTank = this.spectatedTank || this.player;
+      this.camera.fov = 60;
+      this.camera.updateProjectionMatrix();
+
+      const targetPos = this._v1.set(focusTank.x, focusTank.y + 3.0, focusTank.z);
+      const camOffset = this._v2.set(
+        Math.sin(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance,
+        Math.sin(this.cameraPitch) * this.cameraDistance + 2.6,
+        Math.cos(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance
+      );
+
+      const desiredCamPos = this._v3.copy(targetPos).add(camOffset);
+      const terrainAtCam = this.terrain.getHeight(desiredCamPos.x, desiredCamPos.z) + 1.5;
+      if (desiredCamPos.y < terrainAtCam) {
+        desiredCamPos.y = terrainAtCam;
+      }
+
+      this.camera.position.copy(desiredCamPos);
+      this.camera.lookAt(targetPos);
       return;
     }
 
-    // WoT RNG (+/- 15%) for penetration roll
-    const penRng = 0.85 + Math.random() * 0.3;
-    const rolledPen = proj.penetration * penRng;
+    const playerMesh = this.tankMeshes.get(this.player.id);
+    if (!playerMesh) return;
 
-    const isPenetrated = proj.shellType === 'HE' || rolledPen >= zoneInfo.effectiveArmor;
+    const tankDef = this.player.tankDef;
+    const installedTurret =
+      tankDef.turrets.find((t) => t.id === tankDef.installedTurretId) || tankDef.turrets[0];
 
-    if (isPenetrated) {
-      const dmgRng = 0.85 + Math.random() * 0.3;
-      let finalDamage = Math.round(proj.damage * dmgRng);
+    const minRotX = -THREE.MathUtils.degToRad(tankDef.gunElevationDeg || 24);
+    const maxRotX = THREE.MathUtils.degToRad(tankDef.gunDepressionDeg || 9);
 
-      if (proj.shellType === 'HE' && rolledPen < zoneInfo.effectiveArmor) {
-        finalDamage = Math.round(finalDamage * 0.45);
+    const turretMult =
+      this.player.modules.turretRing === 'destroyed'
+        ? 0.25
+        : this.player.modules.turretRing === 'damaged'
+        ? 0.55
+        : 1.0;
+    const gunnerMult = this.player.crew.gunner === 'injured' ? 0.8 : 1.0;
+    const turretTraverseRate =
+      THREE.MathUtils.degToRad(installedTurret.traverseSpeed || 38) * turretMult * gunnerMult;
+
+    const rayTargets: THREE.Object3D[] = [this.terrain.terrainMesh];
+    for (const enemy of this.participants) {
+      if (!enemy.isAlive || enemy.team === 'green' || !enemy.isSpotted) continue;
+      const bundle = this.tankMeshes.get(enemy.id);
+      if (bundle) {
+        rayTargets.push(bundle.hullGroup, bundle.turretGroup);
       }
+    }
 
-      target.currentHP = Math.max(0, target.currentHP - finalDamage);
+    if (isSpgOverhead) {
+      // WoT Overhead Strategic Artillery View!
+      const focusY = this.terrain.getHeight(this.spgAimX, this.spgAimZ);
+      const camHeight = 96 / Math.max(1, this.sniperZoomLevel * 0.72);
+      const camBack = 38 / Math.max(1, this.sniperZoomLevel * 0.72);
 
-      // Permanent 3D penetration hole at exact impact site!
-      this.spawnArmorImpactHole(target, hitPoint, hitNormal, true, hitObject);
-      this.spawn3DBurst(hitPoint.x, hitPoint.y, hitPoint.z, 'penetration', 11);
-
-      // Internal Module & Crew damage roll
-      const detonated = this.rollInternalModuleAndCrewDamage(
-        target,
-        zoneInfo.zoneName,
-        isShooterPlayer,
-        shooter
+      this.camera.fov = 52;
+      this.camera.updateProjectionMatrix();
+      this.camera.position.set(
+        this.spgAimX + Math.sin(this.cameraYaw) * camBack,
+        focusY + camHeight,
+        this.spgAimZ + Math.cos(this.cameraYaw) * camBack
       );
+      this.camera.lookAt(this.spgAimX, focusY, this.spgAimZ);
 
-      if (target.baseCapturePoints > 0) {
-        target.baseCapturePoints = 0;
-        if (isShooterPlayer) {
-          this.addBattleRibbon('defense', 'Захист бази!');
-        }
+      this._raycaster.setFromCamera(this._ndcCenter, this.camera);
+      this._raycaster.near = 5.0;
+      this._raycaster.far = 350;
+      const hits = this._raycaster.intersectObjects(rayTargets, true);
+      if (hits.length > 0) {
+        this.aimTargetPoint.copy(hits[0].point);
+      } else {
+        this.aimTargetPoint.set(this.spgAimX, focusY, this.spgAimZ);
       }
+    } else if (this.isSniperMode) {
+      playerMesh.rootGroup.updateMatrixWorld(true);
+      playerMesh.mantletGroup.getWorldPosition(this._v1);
 
-      if (shooter) {
-        shooter.damageDealt += finalDamage;
-      }
+      this.camera.position.set(this._v1.x, this._v1.y + 0.52, this._v1.z);
+      this.camera.fov = 42 / this.sniperZoomLevel;
+      this.camera.updateProjectionMatrix();
 
-      if (isShooterPlayer) {
-        this.playerPenetrations++;
-        soundEngine.playPenetration();
-        soundEngine.playRadioCue('penetration');
-        this.addBattleRibbon('damage', `${zoneInfo.zoneName}: -${finalDamage} HP`, finalDamage);
-      }
+      const lookDir = this._v2.set(
+        -Math.sin(this.cameraYaw) * Math.cos(this.cameraPitch),
+        -Math.sin(this.cameraPitch),
+        -Math.cos(this.cameraYaw) * Math.cos(this.cameraPitch)
+      ).normalize();
 
-      this.spawnHitEffect(
-        hitPoint.x,
-        hitPoint.y,
-        hitPoint.z,
-        'penetration',
-        '#ef4444',
-        finalDamage,
-        `${zoneInfo.zoneName}`
-      );
+      this._v3.copy(this.camera.position).addScaledVector(lookDir, 380);
+      this.camera.lookAt(this._v3);
 
-      if (target.currentHP <= 0 && target.isAlive) {
-        target.isAlive = false;
-        if (shooter) shooter.kills++;
-        this.spawn3DBurst(target.x, target.y + 1.2, target.z, 'explosion', detonated ? 24 : 16);
-        this.spawnHitEffect(target.x, target.y + 1, target.z, 'explosion', '#dc2626');
-        soundEngine.playExplosion();
-
-        if (isShooterPlayer) {
-          soundEngine.playRadioCue('kill');
-          this.addBattleRibbon('kill', `Знищено: ${target.name}`);
-        }
+      this._raycaster.setFromCamera(this._ndcCenter, this.camera);
+      this._raycaster.near = 6.0;
+      this._raycaster.far = 550;
+      const hits = this._raycaster.intersectObjects(rayTargets, true);
+      if (hits.length > 0) {
+        this.aimTargetPoint.copy(hits[0].point);
+      } else {
+        this.aimTargetPoint.copy(this._v3);
       }
     } else {
-      // Non-penetration armor scar!
-      target.damageBlocked += proj.damage;
-      this.spawnArmorImpactHole(target, hitPoint, hitNormal, false, hitObject);
-      this.spawn3DBurst(hitPoint.x, hitPoint.y, hitPoint.z, 'ricochet', 7);
-      this.spawnHitEffect(
-        hitPoint.x,
-        hitPoint.y,
-        hitPoint.z,
-        'ricochet',
-        '#94a3b8',
-        undefined,
-        `НЕ ПРОБИТО: ${zoneInfo.zoneName}`
+      this.camera.fov = 60;
+      this.camera.updateProjectionMatrix();
+
+      const targetPos = this._v1.set(this.player.x, this.player.y + 3.0, this.player.z);
+      const camOffset = this._v2.set(
+        Math.sin(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance,
+        Math.sin(this.cameraPitch) * this.cameraDistance + 2.6,
+        Math.cos(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance
       );
-      if (isShooterPlayer) {
-        soundEngine.playRicochet();
-        soundEngine.playRadioCue('ricochet');
-        this.addBattleRibbon('ricochet', `Не пробито: ${zoneInfo.zoneName}`);
+
+      const desiredCamPos = this._v3.copy(targetPos).add(camOffset);
+      const terrainAtCam = this.terrain.getHeight(desiredCamPos.x, desiredCamPos.z) + 1.5;
+      if (desiredCamPos.y < terrainAtCam) {
+        desiredCamPos.y = terrainAtCam;
       }
+
+      this.camera.position.copy(desiredCamPos);
+      this.camera.lookAt(targetPos);
+
+      this._raycaster.setFromCamera(this._ndcCenter, this.camera);
+      this._raycaster.near = Math.max(4.0, this.cameraDistance * 0.72);
+      this._raycaster.far = 550;
+
+      const hits = this._raycaster.intersectObjects(rayTargets, true);
+      const validHit = hits.find((h) => h.point.distanceTo(targetPos) >= 4.5);
+      if (validHit) {
+        this.aimTargetPoint.copy(validHit.point);
+      } else {
+        this._raycaster.ray.at(380, this.aimTargetPoint);
+      }
+    }
+
+    // Unified Slope-Compensated Turret Yaw & Barrel Elevation
+    playerMesh.rootGroup.updateMatrixWorld(true);
+    const localAimInHull = playerMesh.hullGroup.worldToLocal(this._v2.copy(this.aimTargetPoint));
+    const turretOffset = playerMesh.turretGroup.position;
+    let targetRelAngle = Math.atan2(
+      localAimInHull.x - turretOffset.x,
+      localAimInHull.z - turretOffset.z
+    );
+
+    if (tankDef.tankClass === 'destroyer') {
+      targetRelAngle = THREE.MathUtils.clamp(targetRelAngle, -0.32, 0.32);
+    } else if (isSPG) {
+      targetRelAngle = THREE.MathUtils.clamp(targetRelAngle, -0.58, 0.58);
+    }
+
+    const yawDiff = targetRelAngle - this.player.turretRotationY;
+    const rateMult = this.isSniperMode ? 1.4 : 1.0;
+    if (Math.abs(yawDiff) > 0.003) {
+      this.player.turretRotationY +=
+        Math.sign(yawDiff) * Math.min(Math.abs(yawDiff), turretTraverseRate * rateMult * dt);
+    }
+
+    playerMesh.turretGroup.rotation.y = this.player.turretRotationY;
+    playerMesh.rootGroup.updateMatrixWorld(true);
+
+    const localAimInTurret = playerMesh.turretGroup.worldToLocal(this._v2.copy(this.aimTargetPoint));
+    const dy = localAimInTurret.y - playerMesh.mantletGroup.position.y;
+    const dz = localAimInTurret.z - playerMesh.mantletGroup.position.z;
+    const dx = localAimInTurret.x - playerMesh.mantletGroup.position.x;
+    const horizDist = Math.max(1.0, Math.hypot(dx, dz));
+
+    let desiredRotX = -Math.atan2(dy, horizDist);
+    if (isSPG) {
+      // Solve exact indirect-fire parabolic elevation angle for v = 118 m/s & g = 9.81 * 1.45
+      const g = 9.81 * 1.45;
+      const v = 118;
+      const v2 = v * v;
+      const disc = v2 * v2 - g * (g * horizDist * horizDist + 2 * dy * v2);
+      if (disc >= 0) {
+        const pitchRad = Math.atan((v2 - Math.sqrt(disc)) / (g * horizDist));
+        desiredRotX = -pitchRad;
+      } else {
+        desiredRotX = -THREE.MathUtils.degToRad(45);
+      }
+    }
+
+    const clampedRotX = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
+    this.isAimBlockedByUBN = Math.abs(desiredRotX - clampedRotX) > 0.02 || (isSPG && Math.abs(yawDiff) > 0.14);
+    this.player.gunElevation = THREE.MathUtils.damp(
+      this.player.gunElevation,
+      clampedRotX,
+      this.isSniperMode ? 18 : 14,
+      dt
+    );
+    playerMesh.mantletGroup.rotation.x = this.player.gunElevation;
+
+    this.updatePenetrationIndicator();
+  }
+
+  private updatePenetrationIndicator() {
+    this._raycaster.setFromCamera(this._ndcCenter, this.camera);
+    this._raycaster.near = 2.0;
+    this._raycaster.far = 550;
+
+    let foundTarget: BattleParticipant | null = null;
+    let bestHit: THREE.Intersection | null = null;
+    let bestDist = Infinity;
+
+    for (const enemy of this.participants) {
+      if (!enemy.isAlive || enemy.team === 'green' || !enemy.isSpotted) continue;
+      const meshBundle = this.tankMeshes.get(enemy.id);
+      if (!meshBundle) continue;
+
+      const intersects = this._raycaster.intersectObjects(
+        [meshBundle.hullGroup, meshBundle.turretGroup],
+        true
+      );
+      if (intersects.length > 0 && intersects[0].distance < bestDist) {
+        bestDist = intersects[0].distance;
+        foundTarget = enemy;
+        bestHit = intersects[0];
+      }
+    }
+
+    if (foundTarget && bestHit) {
+      const cameraDir = this._raycaster.ray.direction;
+      let worldNormal: THREE.Vector3 | undefined;
+      if (bestHit.face) {
+        this._nMat.getNormalMatrix(bestHit.object.matrixWorld);
+        worldNormal = this._v1.copy(bestHit.face.normal).applyMatrix3(this._nMat).normalize();
+      }
+      const bundle = this.tankMeshes.get(foundTarget.id);
+      const zoneInfo = this.ballistics.getArmorZoneAtHit(
+        foundTarget,
+        bestHit.point,
+        cameraDir,
+        worldNormal,
+        bestHit.object,
+        this.player.activeShell,
+        bundle
+      );
+
+      this.targetTankName = `${foundTarget.name} [${zoneInfo.zoneName}: ${zoneInfo.effectiveArmor}мм]`;
+
+      const playerGun =
+        this.player.tankDef.guns.find((g) => g.id === this.player.tankDef.installedGunId) ||
+        this.player.tankDef.guns[0];
+
+      const currentPen =
+        this.player.activeShell === 'APCR'
+          ? playerGun.penetrationAPCR
+          : this.player.activeShell === 'HE'
+          ? playerGun.penetrationAP * 0.45
+          : playerGun.penetrationAP;
+
+      const penRatio = currentPen / Math.max(1, zoneInfo.effectiveArmor);
+
+      if (zoneInfo.isRicochet && this.player.activeShell !== 'HE') {
+        this.penetrationIndicator = 'red';
+      } else if (penRatio >= 1.15) {
+        this.penetrationIndicator = 'green';
+      } else if (penRatio >= 0.88) {
+        this.penetrationIndicator = 'orange';
+      } else {
+        this.penetrationIndicator = 'red';
+      }
+    } else {
+      this.penetrationIndicator = 'none';
+      this.targetTankName = '';
     }
   }
 
@@ -1945,10 +1164,7 @@ export class BattleEngine {
     if (this.player.crew.commander === 'injured') playerViewRange *= 0.85;
 
     for (const tank of this.participants) {
-      if (tank.isPlayer || tank.team === 'green') {
-        tank.isSpotted = true;
-        continue;
-      }
+      if (!tank.isAlive) continue;
 
       if (tank.spotTimer > 0) {
         tank.spotTimer -= dt;
@@ -1957,26 +1173,45 @@ export class BattleEngine {
         }
       }
 
-      for (const ally of this.participants) {
-        if (!ally.isAlive || ally.team !== 'green') continue;
+      // WoT Concealment: Bushes + Camo Net + Wheeled/Light class camo (proxy spot 50m)
+      const inBush = this.terrain.isPointInBush(tank.x, tank.z);
+      const hasCamoNet = tank.tankDef.equippedGear.includes('camo_net');
+      const isScoutClass =
+        tank.tankDef.tankClass === 'wheeled' || tank.tankDef.tankClass === 'light';
+      const isStationary = Math.abs(tank.speed) < 0.4;
+      const camoReduction =
+        (inBush ? 0.34 : 0) +
+        (hasCamoNet && isStationary ? 0.16 : 0) +
+        (isScoutClass ? 0.18 : tank.tankDef.tankClass === 'destroyer' ? 0.14 : 0);
 
-        const dist = Math.hypot(tank.x - ally.x, tank.z - ally.z);
-        const effectiveView = ally.isPlayer ? playerViewRange : 330;
+      for (const observer of this.participants) {
+        if (!observer.isAlive || observer.team === tank.team) continue;
+
+        const obsTurret =
+          observer.tankDef.turrets.find((t) => t.id === observer.tankDef.installedTurretId) ||
+          observer.tankDef.turrets[0];
+        let rawView = observer.isPlayer
+          ? playerViewRange
+          : obsTurret.viewRange * (observer.tankDef.equippedGear.includes('optics') ? 1.12 : 1.0);
+        if (observer.modules.optics === 'damaged') rawView *= 0.65;
+
+        const effectiveView = Math.max(50, rawView * (1 - camoReduction));
+        const dist = Math.hypot(tank.x - observer.x, tank.z - observer.z);
 
         if (dist <= effectiveView) {
-          const midX = (tank.x + ally.x) * 0.5;
-          const midZ = (tank.z + ally.z) * 0.5;
+          const midX = (tank.x + observer.x) * 0.5;
+          const midZ = (tank.z + observer.z) * 0.5;
           const midGroundY = this.terrain.getHeight(midX, midZ);
-          const lineY = (tank.y + ally.y) * 0.5 + 1.2;
+          const lineY = (tank.y + observer.y) * 0.5 + 1.4;
 
-          if (midGroundY < lineY + 4.0) {
+          if (dist < 55 || midGroundY < lineY + 4.2) {
             const wasSpotted = tank.isSpotted;
             tank.isSpotted = true;
-            tank.spotTimer = 10.0;
+            tank.spotTimer = 8.5;
 
-            if (!wasSpotted && ally.isPlayer) {
+            if (!wasSpotted && observer.isPlayer && tank.team === 'red') {
               this.player.spottedCount++;
-              this.addBattleRibbon('spot', `Виявлено: ${tank.name}`);
+              this.effects.addBattleRibbon('spot', `Виявлено: ${tank.name}`);
             }
           }
         }
@@ -1994,14 +1229,18 @@ export class BattleEngine {
     for (const tank of this.participants) {
       if (!tank.isAlive) continue;
 
-      const distToRedBase = Math.hypot(tank.x - redBase.x, tank.z - redBase.z);
-      if (distToRedBase <= redBase.radius && tank.team === 'green') {
+      if (
+        Math.hypot(tank.x - redBase.x, tank.z - redBase.z) <= redBase.radius &&
+        tank.team === 'green'
+      ) {
         greenInRedBase++;
         tank.baseCapturePoints += dt * 1.5;
       }
 
-      const distToGreenBase = Math.hypot(tank.x - greenBase.x, tank.z - greenBase.z);
-      if (distToGreenBase <= greenBase.radius && tank.team === 'red') {
+      if (
+        Math.hypot(tank.x - greenBase.x, tank.z - greenBase.z) <= greenBase.radius &&
+        tank.team === 'red'
+      ) {
         redInGreenBase++;
         tank.baseCapturePoints += dt * 1.5;
       }
@@ -2020,7 +1259,11 @@ export class BattleEngine {
 
     if (redInGreenBase > 0) {
       this.redCaptureProgress = Math.min(100, this.redCaptureProgress + redInGreenBase * 1.2 * dt);
-      soundEngine.playBaseAlarm();
+      const now = performance.now();
+      if (now - this.lastBaseAlarmTime > 3200) {
+        this.lastBaseAlarmTime = now;
+        soundEngine.playBaseAlarm();
+      }
       if (this.redCaptureProgress >= 100) {
         this.finishBattle('capture');
         return;
@@ -2028,352 +1271,11 @@ export class BattleEngine {
     }
   }
 
-  private update3DMeshes(dt: number) {
-    for (const tank of this.participants) {
-      const bundle = this.tankMeshes.get(tank.id);
-      if (!bundle) continue;
-
-      bundle.rootGroup.position.set(tank.x, tank.y, tank.z);
-      bundle.rootGroup.rotation.order = 'YXZ';
-      bundle.rootGroup.rotation.y = tank.rotationY;
-      bundle.rootGroup.rotation.x = tank.pitch;
-      bundle.rootGroup.rotation.z = tank.roll;
-
-      bundle.turretGroup.rotation.y = tank.turretRotationY;
-      bundle.mantletGroup.rotation.x = tank.gunElevation;
-
-      // Blown turret fly-off animation on Ammo Rack Detonation!
-      if (!tank.isAlive && tank.ammoRackDetonated) {
-        if (bundle.turretGroup.position.y < 14) {
-          bundle.turretGroup.position.y += 14 * dt;
-          bundle.turretGroup.rotation.x += 2.8 * dt;
-          bundle.turretGroup.rotation.z += 1.6 * dt;
-        }
-      }
-
-      if (bundle.recoilOffset > 0) {
-        bundle.recoilOffset = Math.max(0, bundle.recoilOffset - 2.5 * dt);
-        bundle.gunBarrelMesh.position.z = -bundle.recoilOffset;
-      }
-
-      if (!tank.isAlive) {
-        bundle.rootGroup.visible = true;
-      } else {
-        bundle.rootGroup.visible = tank.team === 'green' || tank.isSpotted;
-      }
-    }
-  }
-
-  private updateCamera(dt: number) {
-    if (!this.player) return;
-
-    const mouseSens = this.isSniperMode ? 0.0014 : 0.0022;
-    this.cameraYaw -= this.mouseLookDelta.x * mouseSens;
-    this.cameraPitch = Math.max(
-      -0.42,
-      Math.min(0.78, this.cameraPitch + this.mouseLookDelta.y * mouseSens)
-    );
-    this.mouseLookDelta.x = 0;
-    this.mouseLookDelta.y = 0;
-
-    const playerMesh = this.tankMeshes.get(this.player.id);
-    if (!playerMesh) return;
-
-    const tankDef = this.player.tankDef;
-    const installedTurret =
-      tankDef.turrets.find((t) => t.id === tankDef.installedTurretId) || tankDef.turrets[0];
-
-    // Gun elevation limits (in Three.js +Z forward right-hand rule: negative rotX = barrel UP, positive rotX = barrel DOWN)
-    const minRotX = -THREE.MathUtils.degToRad(tankDef.gunElevationDeg || 24);
-    const maxRotX = THREE.MathUtils.degToRad(tankDef.gunDepressionDeg || 9);
-
-    const turretMult =
-      this.player.modules.turretRing === 'destroyed'
-        ? 0.25
-        : this.player.modules.turretRing === 'damaged'
-        ? 0.55
-        : 1.0;
-    const gunnerMult = this.player.crew.gunner === 'injured' ? 0.8 : 1.0;
-    const turretTraverseRate =
-      THREE.MathUtils.degToRad(installedTurret.traverseSpeed || 38) * turretMult * gunnerMult;
-
-    if (this.isSniperMode) {
-      playerMesh.rootGroup.updateMatrixWorld(true);
-      const mantletPos = new THREE.Vector3();
-      playerMesh.mantletGroup.getWorldPosition(mantletPos);
-
-      this.camera.position.set(mantletPos.x, mantletPos.y + 0.55, mantletPos.z);
-      this.camera.fov = 42 / this.sniperZoomLevel;
-      this.camera.updateProjectionMatrix();
-
-      // Look direction from cameraYaw & cameraPitch: negative cameraPitch = look UP
-      const lookDir = new THREE.Vector3(
-        -Math.sin(this.cameraYaw) * Math.cos(this.cameraPitch),
-        -Math.sin(this.cameraPitch),
-        -Math.cos(this.cameraYaw) * Math.cos(this.cameraPitch)
-      ).normalize();
-
-      this.aimTargetPoint.copy(this.camera.position).addScaledVector(lookDir, 380);
-      this.camera.lookAt(this.aimTargetPoint);
-
-      let relYaw = this.cameraYaw - this.player.rotationY + Math.PI;
-      while (relYaw > Math.PI) relYaw -= Math.PI * 2;
-      while (relYaw < -Math.PI) relYaw += Math.PI * 2;
-
-      if (tankDef.tankClass === 'destroyer') {
-        relYaw = THREE.MathUtils.clamp(relYaw, -0.32, 0.32);
-      }
-
-      const yawDiff = relYaw - this.player.turretRotationY;
-      this.player.turretRotationY +=
-        Math.sign(yawDiff) * Math.min(Math.abs(yawDiff), turretTraverseRate * 1.4 * dt);
-
-      // In sniper mode: +cameraPitch directly equals mantlet rotation.x!
-      const desiredRotX = this.cameraPitch;
-      const clampedRotX = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
-      this.isAimBlockedByUBN = Math.abs(desiredRotX - clampedRotX) > 0.015;
-      this.player.gunElevation = THREE.MathUtils.damp(this.player.gunElevation, clampedRotX, 16, dt);
-    } else {
-      // Elevated Third-Person Chase Camera (higher WoT commander perspective)
-      this.camera.fov = 60;
-      this.camera.updateProjectionMatrix();
-
-      const targetPos = new THREE.Vector3(this.player.x, this.player.y + 3.0, this.player.z);
-      const camOffset = new THREE.Vector3(
-        Math.sin(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance,
-        Math.sin(this.cameraPitch) * this.cameraDistance + 2.6,
-        Math.cos(this.cameraYaw) * Math.cos(this.cameraPitch) * this.cameraDistance
-      );
-
-      const desiredCamPos = targetPos.clone().add(camOffset);
-      const terrainAtCam = this.terrain.getHeight(desiredCamPos.x, desiredCamPos.z) + 1.5;
-      if (desiredCamPos.y < terrainAtCam) {
-        desiredCamPos.y = terrainAtCam;
-      }
-
-      this.camera.position.copy(desiredCamPos);
-      this.camera.lookAt(targetPos);
-
-      // Raycast from camera center against BOTH spotted enemy tanks AND terrain so aiming at a tank locks accurately!
-      this._scratchRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-      this._scratchRaycaster.near = 2.0;
-      this._scratchRaycaster.far = 550;
-
-      const rayTargets: THREE.Object3D[] = [this.terrain.terrainMesh];
-      for (const enemy of this.participants) {
-        if (!enemy.isAlive || enemy.team === 'green' || !enemy.isSpotted) continue;
-        const bundle = this.tankMeshes.get(enemy.id);
-        if (bundle) {
-          rayTargets.push(bundle.hullGroup, bundle.turretGroup);
-        }
-      }
-
-      const hits = this._scratchRaycaster.intersectObjects(rayTargets, true);
-      if (hits.length > 0) {
-        this.aimTargetPoint.copy(hits[0].point);
-      } else {
-        this._scratchRaycaster.ray.at(380, this.aimTargetPoint);
-      }
-
-      // Compute Horizontal Turret Aim Angle
-      playerMesh.rootGroup.updateMatrixWorld(true);
-      const turretWorldPos = new THREE.Vector3();
-      playerMesh.turretGroup.getWorldPosition(turretWorldPos);
-
-      const targetWorldYaw = Math.atan2(
-        this.aimTargetPoint.x - turretWorldPos.x,
-        this.aimTargetPoint.z - turretWorldPos.z
-      );
-
-      let targetRelAngle = targetWorldYaw - this.player.rotationY;
-      while (targetRelAngle > Math.PI) targetRelAngle -= Math.PI * 2;
-      while (targetRelAngle < -Math.PI) targetRelAngle += Math.PI * 2;
-
-      if (tankDef.tankClass === 'destroyer') {
-        targetRelAngle = THREE.MathUtils.clamp(targetRelAngle, -0.32, 0.32);
-      }
-
-      const diff = targetRelAngle - this.player.turretRotationY;
-      if (Math.abs(diff) > 0.005) {
-        this.player.turretRotationY +=
-          Math.sign(diff) * Math.min(Math.abs(diff), turretTraverseRate * dt);
-      }
-
-      // Apply horizontal turret yaw before computing mantlet local elevation pitch!
-      playerMesh.turretGroup.rotation.y = this.player.turretRotationY;
-      playerMesh.rootGroup.updateMatrixWorld(true);
-
-      const localAimInTurret = playerMesh.turretGroup.worldToLocal(
-        this._scratchVec2.copy(this.aimTargetPoint)
-      );
-      const dy = localAimInTurret.y - playerMesh.mantletGroup.position.y;
-      const dz = localAimInTurret.z - playerMesh.mantletGroup.position.z;
-      const dx = localAimInTurret.x - playerMesh.mantletGroup.position.x;
-      const horizDist = Math.max(1.0, Math.hypot(dx, dz));
-
-      // Negative atan2(dy, horizDist): positive dy (aim UP) -> negative rot.x (barrel UP)!
-      const desiredRotX = -Math.atan2(dy, horizDist);
-      const clampedRotX = THREE.MathUtils.clamp(desiredRotX, minRotX, maxRotX);
-      this.isAimBlockedByUBN = Math.abs(desiredRotX - clampedRotX) > 0.015;
-      this.player.gunElevation = THREE.MathUtils.damp(this.player.gunElevation, clampedRotX, 14, dt);
-    }
-
-    this.updatePenetrationIndicator();
-  }
-
-  private updatePenetrationIndicator() {
-    this._scratchRaycaster.setFromCamera(new THREE.Vector2(0, 0), this.camera);
-    this._scratchRaycaster.near = 2.0;
-    this._scratchRaycaster.far = 550;
-
-    let foundTarget: BattleParticipant | null = null;
-    let hitPoint: THREE.Vector3 | null = null;
-
-    for (const enemy of this.participants) {
-      if (!enemy.isAlive || enemy.team === 'green' || !enemy.isSpotted) continue;
-      const meshBundle = this.tankMeshes.get(enemy.id);
-      if (!meshBundle) continue;
-
-      const intersects = this._scratchRaycaster.intersectObjects(
-        [meshBundle.hullGroup, meshBundle.turretGroup],
-        true
-      );
-      if (intersects.length > 0) {
-        foundTarget = enemy;
-        hitPoint = intersects[0].point;
-        break;
-      }
-    }
-
-    if (foundTarget && hitPoint) {
-      const cameraDir = this._scratchRaycaster.ray.direction;
-      const zoneInfo = this.getArmorZoneAtHit(foundTarget, hitPoint, cameraDir);
-
-      this.targetTankName = `${foundTarget.name} [${zoneInfo.zoneName}: ${zoneInfo.nominalArmor}мм]`;
-
-      const playerGun =
-        this.player.tankDef.guns.find((g) => g.id === this.player.tankDef.installedGunId) ||
-        this.player.tankDef.guns[0];
-
-      const currentPen =
-        this.player.activeShell === 'APCR'
-          ? playerGun.penetrationAPCR
-          : this.player.activeShell === 'HE'
-          ? playerGun.penetrationAP * 0.45
-          : playerGun.penetrationAP;
-
-      const penRatio = currentPen / zoneInfo.effectiveArmor;
-
-      if (zoneInfo.isRicochet && this.player.activeShell !== 'HE') {
-        this.penetrationIndicator = 'red';
-      } else if (penRatio >= 1.15) {
-        this.penetrationIndicator = 'green';
-      } else if (penRatio >= 0.88) {
-        this.penetrationIndicator = 'orange';
-      } else {
-        this.penetrationIndicator = 'red';
-      }
-    } else {
-      this.penetrationIndicator = 'none';
-      this.targetTankName = '';
-    }
-  }
-
-  private checkObstacleCollision(x: number, z: number, tankRadius: number): boolean {
-    for (const obs of this.terrain.coverObstacles) {
-      const d = Math.hypot(x - obs.x, z - obs.z);
-      if (d < obs.radius + tankRadius) {
-        return true;
-      }
-    }
-    return false;
-  }
-
-  private spawnHitEffect(
-    x: number,
-    y: number,
-    z: number,
-    type: 'penetration' | 'ricochet' | 'explosion' | 'track_break',
-    color: string,
-    damageNumber?: number,
-    text?: string
-  ) {
-    this.hitEffects.push({
-      id: `fx_${Date.now()}_${Math.random()}`,
-      x,
-      y,
-      z,
-      type,
-      color,
-      life: 0,
-      maxLife: 1.2,
-      damageNumber,
-      text,
-    });
-  }
-
-  private updateEffects(dt: number) {
-    for (let i = this.hitEffects.length - 1; i >= 0; i--) {
-      const fx = this.hitEffects[i];
-      fx.life += dt;
-      if (fx.life >= fx.maxLife) {
-        this.hitEffects.splice(i, 1);
-      }
-    }
-
-    // Update 3D particles (sparks, smoke, dust, explosions)
-    for (let i = this.activeParticles.length - 1; i >= 0; i--) {
-      const p = this.activeParticles[i];
-      p.life += dt;
-      if (p.life >= p.maxLife) {
-        this.effectsGroup.remove(p.mesh);
-        p.mesh.geometry.dispose();
-        (p.mesh.material as THREE.Material).dispose();
-        this.activeParticles.splice(i, 1);
-        continue;
-      }
-      p.vy -= p.gravity * dt;
-      p.mesh.position.x += p.vx * dt;
-      p.mesh.position.y += p.vy * dt;
-      p.mesh.position.z += p.vz * dt;
-      const t = p.life / p.maxLife;
-      const s = THREE.MathUtils.lerp(p.scaleStart, p.scaleEnd, t);
-      p.mesh.scale.setScalar(s);
-      (p.mesh.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - t);
-    }
-
-    const now = Date.now();
-    for (let i = this.battleRibbons.length - 1; i >= 0; i--) {
-      if (now - this.battleRibbons[i].timestamp > 4500) {
-        this.battleRibbons.splice(i, 1);
-      }
-    }
-  }
-
-  public addBattleRibbon(
-    type: BattleRibbon['type'],
-    title: string,
-    value?: number
-  ) {
-    this.battleRibbons.unshift({
-      id: `ribbon_${Date.now()}_${Math.random()}`,
-      type,
-      title,
-      value,
-      timestamp: Date.now(),
-    });
-    if (this.battleRibbons.length > 5) {
-      this.battleRibbons.pop();
-    }
-  }
-
   private checkBattleStatus() {
     const aliveGreen = this.participants.filter((p) => p.team === 'green' && p.isAlive).length;
     const aliveRed = this.participants.filter((p) => p.team === 'red' && p.isAlive).length;
 
-    if (aliveRed === 0) {
-      this.finishBattle('annihilation');
-    } else if (aliveGreen === 0) {
+    if (aliveRed === 0 || aliveGreen === 0) {
       this.finishBattle('annihilation');
     }
   }
@@ -2440,28 +1342,14 @@ export class BattleEngine {
   }
 
   public dispose() {
-    for (const id of Array.from(this.projectileMeshes.keys())) {
-      this.removeProjectileVisual(id);
-    }
-    for (const p of this.activeParticles) {
-      this.effectsGroup.remove(p.mesh);
-      p.mesh.geometry.dispose();
-      (p.mesh.material as THREE.Material).dispose();
-    }
-    this.activeParticles = [];
-    for (const list of this.tankDecals.values()) {
-      for (const m of list) {
-        if (m.parent) m.parent.remove(m);
-        m.traverse((c) => {
-          if (c instanceof THREE.Mesh) {
-            c.geometry.dispose();
-            (c.material as THREE.Material).dispose();
-          }
-        });
-      }
-    }
-    this.tankDecals.clear();
+    this.ballistics.dispose();
+    this.effects.dispose();
     this.terrain.dispose();
+
+    for (const bundle of this.tankMeshes.values()) {
+      this.scene.remove(bundle.rootGroup);
+      disposeTank3D(bundle);
+    }
     this.tankMeshes.clear();
   }
 }
